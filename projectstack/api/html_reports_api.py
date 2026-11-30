@@ -316,6 +316,11 @@ def _report_graphs(report_id: str) -> tuple[Path, dict[str, Any]]:
                     dg.capture_graphs(folder / "report", out)
                 except dg.GraphCaptureError as exc:
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
+                if meta.get("graphs_error"):                  # captured now: the report no longer says they failed
+                    meta["graphs_error"] = None
+                    with _lock:
+                        if report_id not in _active:
+                            _write_meta(meta)
     return out, meta
 
 

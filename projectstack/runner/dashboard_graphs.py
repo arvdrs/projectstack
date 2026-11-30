@@ -163,14 +163,21 @@ class _Chrome:
     def __enter__(self) -> "_Chrome":
         from websockets.sync.client import connect
         self.profile = Path(tempfile.mkdtemp(prefix="pstack-chrome-"))
+        # Everything Chrome writes stays in the throwaway profile, whatever the state of $HOME: its crash
+        # reporter aborts Chrome at start-up (SIGTRAP) when it cannot create its database under
+        # ~/.config, as in a container whose home has folders root made
+        env = {**os.environ, "XDG_CONFIG_HOME": str(self.profile / "config"), "XDG_CACHE_HOME": str(self.profile / "cache")}
         args = [self.binary, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.profile}",
+                f"--crash-dumps-dir={self.profile / 'crashes'}",
                 "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-dev-shm-usage",
                 "--host-resolver-rules=MAP * ~NOTFOUND",          # the dashboard is local files only
                 f"--window-size={WINDOW_W},{WINDOW_H}", "about:blank"]
         if _needs_no_sandbox():
             args.insert(1, "--no-sandbox")
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.log = self.profile / "chrome.log"
+        with self.log.open("wb") as log:
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=log, env=env)
         try:
             port = self._port()
             for _ in range(50):
@@ -193,12 +200,21 @@ class _Chrome:
         marker = self.profile / "DevToolsActivePort"
         for _ in range(200):
             if self.proc.poll() is not None:
-                raise GraphCaptureError(f"Chrome ({self.binary}) exited at start-up with code {self.proc.returncode}")
+                raise GraphCaptureError(f"Chrome ({self.binary}) exited at start-up with code {self.proc.returncode}"
+                                        + self._why())
             try:
                 return int(marker.read_text().splitlines()[0])
             except (OSError, ValueError, IndexError):
                 time.sleep(0.05)
         raise GraphCaptureError("Chrome did not start within 10 seconds")
+
+    def _why(self) -> str:
+        """Chrome's own reason, from the last lines it wrote, for the error message."""
+        try:
+            lines = [ln.strip() for ln in self.log.read_text(errors="replace").splitlines() if ln.strip()]
+        except OSError:
+            return ""
+        return f": {' | '.join(lines[-3:])[:400]}" if lines else ""
 
     def __exit__(self, *exc) -> None:
         try:

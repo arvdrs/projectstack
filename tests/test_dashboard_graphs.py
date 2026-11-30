@@ -62,6 +62,39 @@ def test_clear_errors_without_chrome_or_pages(tmp_path, monkeypatch):
         dg.zip_graphs(tmp_path / "out", "x")
 
 
+def test_chrome_failing_at_start_up_says_why(tmp_path, monkeypatch):
+    fake = tmp_path / "fake-chrome"
+    fake.write_text("#!/bin/sh\necho 'chrome_crashpad_handler: --database is required' >&2\nexit 5\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PSTACK_CHROME", str(fake))
+    pages = tmp_path / "report" / "content" / "pages"
+    pages.mkdir(parents=True)
+    for page in ("OverTime.html", "Throughput.html"):
+        (pages / page).write_text("")
+    with pytest.raises(dg.GraphCaptureError, match="code 5: chrome_crashpad_handler: --database is required"):
+        dg.capture_graphs(tmp_path / "report", tmp_path / "out")
+
+
+@needs_tools
+def test_capture_does_not_depend_on_home(tmp_path, monkeypatch):
+    """In Docker, root once made ~/.config and ~/.cache, and Chrome aborted at start-up (its crash
+    reporter had nowhere to write). Chrome now keeps all it writes in its throwaway profile."""
+    home = tmp_path / "home"
+    for d in (".config", ".cache"):
+        (home / d).mkdir(parents=True)
+        (home / d).chmod(0o500)                                         # not writable, as root's would be
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    jtl = write_csv(tmp_path / "r.jtl", flow_samples(users=2, iterations=2))
+    generate_html_report(jtl, tmp_path / "report", tmp_path / "w", log=lambda m: None)
+    try:
+        assert list(dg.capture_graphs(tmp_path / "report", tmp_path / "graphs")) == dg.SLUGS
+    finally:
+        for d in (".config", ".cache"):
+            (home / d).chmod(0o700)
+
+
 @needs_tools
 def test_capture(tmp_path):
     jtl = write_csv(tmp_path / "r.jtl", flow_samples(users=3, iterations=4, error_every=5))

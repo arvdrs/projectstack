@@ -16,9 +16,9 @@ if [ "$uid" != 0 ] && [ "$uid" != "$(id -u pstack)" ]; then
     groupmod --non-unique --gid "$gid" pstack
     usermod --non-unique --uid "$uid" --gid "$gid" pstack
 fi
-# The data volume follows: on the first start, and if the owner of ./workspace changed
-if [ "$(stat -c %u:%g /data)" != "$(id -u pstack):$(id -g pstack)" ]; then
-    chown -R pstack:pstack /data
-fi
+# The data volume follows: everything in it belongs to pstack. That covers the first start, a
+# change of owner of ./workspace, and files root made (`docker compose exec` runs as root):
+# Chromium, for one, cannot start when root owns ~/.config.
+find /data -xdev \( ! -user pstack -o ! -group pstack \) -exec chown -h pstack:pstack {} +
 
 exec setpriv --reuid=pstack --regid=pstack --init-groups "$@"
