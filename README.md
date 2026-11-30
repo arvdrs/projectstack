@@ -13,7 +13,7 @@ The web app has three parts, in its top navigation:
   per-transaction tables, run comparisons, server metrics, and Word and HTML reports. See
   [Results analysis](#results-analysis).
 - **Reports**: JMeter's own reports for a JTL you already have. These are the HTML dashboard,
-  with its graphs as JPEGs, and the Aggregate Report for the APIs and the transactions, as CSV
+  with its graphs as JPEGs, and the Aggregate Report transaction-wise and API-wise, as CSV
   or Excel. See [Reports from a JTL](#reports-from-a-jtl).
 
 **Settings** holds the AI provider, correlation rule packs, the JMeter path, default test
@@ -314,7 +314,8 @@ chosen on the other:
 - **HTML Report** (`/reports/html`): [JMeter's HTML dashboard](#jmeter-html-report), and its
   [graphs as JPEGs](#graphs-to-download).
 - **Aggregate Report** (`/reports/aggregate`): [JMeter's Aggregate Report](#aggregate-report) in
-  two tables, one for the APIs and one for the transactions, as CSV or Excel.
+  two tables, transaction-wise (each transaction with the requests inside it) and API-wise, as
+  CSV or Excel.
 
 Both read the same files: CSV with or without a header row, with any delimiter, or XML results,
 optionally gzipped. That is the same set results analysis accepts.
@@ -388,21 +389,29 @@ Each one downloads on its own (**Download JPEG**), or all five at once (**Downlo
 
 The **Aggregate Report** tab gives JMeter's Aggregate Report for a result file in two tables:
 
-- **APIs:** every sampler (HTTP requests and any other sampler), one row per label.
-- **Transactions:** the Transaction Controllers, one row per controller. A file without
-  Transaction Controllers has no transactions table.
+- **Transaction-wise:** each Transaction Controller's own row, then the requests that ran inside
+  it, with their numbers in that transaction only. A request used in two transactions has a row
+  in each. A transaction inside another one is listed in the outer one too, marked
+  *transaction*. Requests that ran in no transaction come last, under *Outside any
+  transaction*. TOTAL covers the transactions. A file without Transaction Controllers has no
+  transaction-wise table.
+- **API-wise:** every request (HTTP requests and any other sampler), one row per label, over all
+  its samples, as in JMeter's Aggregate Report listener. TOTAL covers every request.
 
-Each table has JMeter's columns (Label, # Samples, Average, Median, 90%, 95% and 99% Line, Min,
-Max, Error %, Throughput, Received KB/sec, Sent KB/sec), with a TOTAL row for that table's
-samples. Rows are in the order their label first appears in the file, as in JMeter. Click a
-column heading to sort, and type in the filter box to narrow the labels; TOTAL stays last and
-always covers every label.
+Both have JMeter's columns (Label, # Samples, Average, Median, 90%, 95% and 99% Line, Min, Max,
+Error %, Throughput, Received KB/sec, Sent KB/sec). Rows are in the order their label first
+appears in the file, as in JMeter. Click a column heading to sort. In the transaction-wise
+table, sorting orders the transactions and the requests inside each one. Type in the filter box
+to narrow the labels: the transaction-wise table keeps a transaction whose name matches, or
+the requests that match. **Collapse all** and **Expand all**, or the arrow on a transaction,
+show and hide its requests. TOTAL stays last and covers the whole table, whatever the filter
+shows.
 
 1. Drop a JTL on the tab, and optionally give a title (used in the downloaded file names).
 2. Choose what to include (both are off by default):
    - **List sub-results as APIs.** JMeter writes each redirect and embedded resource of a request
      as a row of its own (`Login-0`, `Login-1` after `Login`), and their time is already part of
-     the request.
+     the request. When on, they are listed in both tables.
    - **Count empty transactions.** These are Transaction Controller samples where none of the
      controller's samplers ran (message `Number of samples in transaction : 0`, recorded as 0 ms).
      JMeter's Aggregate Report counts them; its HTML report leaves them out. Counting them pulls
@@ -412,12 +421,18 @@ always covers every label.
 
 Downloads:
 
-- **Download CSV**, on each table: the table exactly as JMeter's Aggregate Report saves it with
-  *Save Table Data* and *Save Table Header*. That is the same header, the same number formats
-  (Error % as `0.210%`, Throughput per second as `12.34567` or `.03118`, KB/sec with two
+- **Download CSV** on the API-wise table: the table exactly as JMeter's Aggregate Report saves
+  it with *Save Table Data* and *Save Table Header*. That is the same header, the same number
+  formats (Error % as `0.210%`, Throughput per second as `12.34567` or `.03118`, KB/sec with two
   decimals), and the same quoting.
-- **Download both (Excel):** one workbook with an *APIs* sheet and a *Transactions* sheet. The
-  numbers stay numbers, Error % is a percentage, and the header and TOTAL rows are bold.
+- **Download CSV** on the transaction-wise table: the same columns and number formats, after two
+  more columns, *Transaction* and *Request*. A transaction's own row has an empty *Request*, and
+  its requests follow it with the transaction's name in *Transaction*. Filtering on that column
+  in a spreadsheet gives one transaction with its requests. The requests in no transaction have
+  *Outside any transaction* there, and TOTAL comes last.
+- **Download both (Excel):** one workbook with a *Transaction-wise* sheet and an *API-wise*
+  sheet, laid out like the CSVs. The numbers stay numbers, Error % is a percentage, and the
+  header, transaction and TOTAL rows are bold.
 
 On the page, Error % and Throughput look as they do in JMeter's table (`0.17%`, `31.6/sec`,
 `52.1/hour`).
@@ -438,7 +453,7 @@ tests check this byte for byte against JMeter's own classes (`tests/jmeter_aggre
 
 - Transactions are the labels with Transaction Controller samples (message
   `Number of samples in transaction …`).
-- Every other label is an API, except sub-results. In a CSV file, a label is a sub-result when it
+- Every other label is a request, except sub-results. In a CSV file, a label is a sub-result when it
   is `<label>-<n>`, `<label>` is a request in the file, and at least 90% of its samples start
   inside a sample of `<label>` on the same thread. That is the rule results analysis uses, and
   the order the rows were written in does not matter. XML files nest sub-results, so there is
@@ -447,13 +462,28 @@ tests check this byte for byte against JMeter's own classes (`tests/jmeter_aggre
   Transaction Controller) are left out, and so is a line cut off at the end of the file. The
   page says how many there were.
 
+**Which requests ran inside which transaction.** JMeter writes each sample when it ends. With
+*Generate parent sample* off (the default), a Transaction Controller's row therefore comes after
+its requests. A transaction owns the requests on its thread that were written before its row
+and started at or after its start. Each request goes to the innermost transaction. With
+*Generate parent sample* on, a CSV file has the transaction's row first, and the requests that
+start inside it belong to it. XML files nest the requests in their transaction.
+
+- A transaction can count samples the file does not have, for example a script sampler whose
+  result is not saved. Its message then says 6 while 5 requests are in the file. The table shows
+  the requests in the file.
+- A JTL sorted by time after the test splits a transaction's requests around its row. Those
+  after the row are then listed as outside any transaction.
+- Each request row in a transaction is JMeter's Aggregate Report of that request's samples in
+  that transaction. The tests check this byte for byte against JMeter, as for the other rows.
+
 **Where reports are kept:** `~/.projectstack/aggregate-reports/<id>/` (`meta.json` and the
 tables). In Docker that is `/data/.projectstack/aggregate-reports`. The uploaded file is deleted
 once the tables are built. Earlier reports are listed under the form, with **View**, **Excel** and
 delete.
 
-**Speed:** about 250,000 samples a second, so a JTL of 2 GB (around 14 million samples) takes about
-a minute. It does not need JMeter.
+**Speed:** roughly 180,000 samples a second, so a JTL of 2 GB (around 14 million samples) takes
+about a minute and a half. It does not need JMeter.
 
 ## Results analysis
 

@@ -1,11 +1,15 @@
 /**
  * Reports → Aggregate Report: upload a JMeter result file (JTL) and get JMeter's Aggregate
- * Report for it as two tables, the APIs and the transactions. Each table downloads as the
- * CSV JMeter's "Save Table Data" writes, and both together as an Excel workbook. Built by
- * ProjectStack with JMeter's own rules (runner/aggregate_report.py); JMeter is not needed.
+ * Report for it as two tables. Transaction-wise lists each transaction with the requests that ran
+ * inside it; API-wise lists every request. Each table downloads as CSV, and both together as an
+ * Excel workbook. Built by ProjectStack with JMeter's own rules (runner/aggregate_report.py);
+ * JMeter is not needed.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, CheckCircle, Download, Eye, FileSpreadsheet, RefreshCw, Search, Table2, Trash2, XCircle } from 'lucide-react'
+import {
+  ArrowDown, ArrowUp, CheckCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Download, Eye, FileSpreadsheet,
+  RefreshCw, Search, Table2, Trash2, XCircle,
+} from 'lucide-react'
 import {
   createAggregateReport, deleteAggregateReport, getAggregateReport, listAggregateReports,
   type AggregateReport, type AggregateRow, type AggregateTable,
@@ -46,97 +50,221 @@ function Check({ checked, onChange, children, hint }: {
   )
 }
 
-/** One aggregate table: sortable by any column (TOTAL stays last), a label filter, and its CSV. */
-function AggregateTableView({ title, note, table, csvUrl, empty, name }: {
-  title: string; note: string; table: AggregateTable; csvUrl: string | null; empty: string; name: string
+type Sort = { key: Key; desc: boolean } | null
+
+/** Rows in the chosen order (numbers largest first on the first click); unsorted keeps the file's order. */
+function sortRows(rows: AggregateRow[], sort: Sort): AggregateRow[] {
+  if (!sort) return rows
+  return [...rows].sort((a, b) => {
+    const x = sortValue(a, sort.key), y = sortValue(b, sort.key)
+    const c = x < y ? -1 : x > y ? 1 : 0
+    return sort.desc ? -c : c
+  })
+}
+const nextSort = (key: Key) => (s: Sort): Sort =>
+  !s || s.key !== key ? { key, desc: key !== 'label' } : s.desc === (key !== 'label') ? { key, desc: !s.desc } : null
+
+const cellStyle = (r: AggregateRow, k: Key, strong: boolean): React.CSSProperties => ({
+  ...td, ...(k === 'label' ? { minWidth: '240px', maxWidth: '460px', overflowWrap: 'anywhere' } : num),
+  ...(strong ? { fontWeight: 600, color: 'var(--text-primary)' } : {}),
+  ...(k === 'error_rate' && r.error_rate > 0 ? { color: 'var(--danger)' } : {}),
+})
+
+function SortableHead({ sort, onSort }: { sort: Sort; onSort: (k: Key) => void }) {
+  return (
+    <thead>
+      <tr>
+        {KEYS.map((k, i) => {
+          const active = sort?.key === k
+          return (
+            <th key={k} style={{ ...th, ...(k === 'label' ? { textAlign: 'left' } : num), position: 'sticky', top: 0, zIndex: 2, background: 'var(--bg-elevated)', padding: 0 }}
+              aria-sort={active ? (sort!.desc ? 'descending' : 'ascending') : 'none'}>
+              <button onClick={() => onSort(k)} title={`Sort by ${HEADINGS[i]}`}
+                style={{ all: 'unset', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', padding: '9px 10px', width: '100%', boxSizing: 'border-box',
+                  justifyContent: k === 'label' ? 'flex-start' : 'flex-end', color: active ? 'var(--text-primary)' : 'var(--text-muted)' }}>
+                {HEADINGS[i]}{active && (sort!.desc ? <ArrowDown size={12} /> : <ArrowUp size={12} />)}
+              </button>
+            </th>
+          )
+        })}
+      </tr>
+    </thead>
+  )
+}
+
+function TotalRow({ total }: { total: AggregateRow }) {
+  return (
+    <tfoot>
+      <tr>
+        {KEYS.map(k => (
+          <td key={k} style={{ ...cellStyle(total, k, true), position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--bg-elevated)', borderTop: '1px solid var(--border-strong)', borderBottom: 'none' }}>
+            {shown(total, k)}
+          </td>
+        ))}
+      </tr>
+    </tfoot>
+  )
+}
+
+/** A table's heading, what it shows, the label filter, any extra controls and its CSV. */
+function TableHeader({ title, count, note, filter, setFilter, csvUrl, children }: {
+  title: string; count: string; note: string; filter: string; setFilter: (v: string) => void; csvUrl: string | null
+  children?: React.ReactNode
 }) {
-  const [sort, setSort] = useState<{ key: Key; desc: boolean } | null>(null)
+  return (
+    <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
+      <div style={{ minWidth: 0, maxWidth: '760px' }}>
+        <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
+          {title} <span style={{ color: 'var(--text-muted)', fontWeight: 400, fontSize: '13px' }}>· {count}</span>
+        </div>
+        <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px', lineHeight: 1.5 }}>{note}</div>
+      </div>
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+        {children}
+        <div style={{ position: 'relative' }}>
+          <Search size={13} style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+          <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Filter labels" aria-label={`Filter ${title} labels`}
+            style={{ ...fieldStyle, width: '200px', padding: '7px 12px 7px 30px', fontSize: '13px', borderRadius: '999px' }} />
+        </div>
+        {csvUrl && <LinkBtn href={csvUrl} download label={`Download the ${title} table as CSV`}><Download size={13} /> Download CSV</LinkBtn>}
+      </div>
+    </div>
+  )
+}
+
+const tableBox: React.CSSProperties = { overflow: 'auto', maxHeight: '70vh', border: '1px solid var(--border)', borderRadius: '12px' }
+const emptyBox: React.CSSProperties = { fontSize: '14px', color: 'var(--text-muted)', border: '1px dashed var(--border-strong)', borderRadius: '12px', padding: '16px' }
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
+/** API-wise: every request, one row per label, sortable (TOTAL stays last) and filterable. */
+function ApiWiseView({ table, csvUrl, name }: { table: AggregateTable; csvUrl: string | null; name: string }) {
+  const title = 'API-wise'
+  const [sort, setSort] = useState<Sort>(null)
   const [filter, setFilter] = useState('')
   const rows = useMemo(() => {
     const q = filter.trim().toLowerCase()
-    const list = q ? table.rows.filter(r => r.label.toLowerCase().includes(q)) : [...table.rows]
-    if (sort) {
-      list.sort((a, b) => {
-        const x = sortValue(a, sort.key), y = sortValue(b, sort.key)
-        const c = x < y ? -1 : x > y ? 1 : 0
-        return sort.desc ? -c : c
-      })
-    }
+    return sortRows(q ? table.rows.filter(r => r.label.toLowerCase().includes(q)) : table.rows, sort)
+  }, [table, sort, filter])
+
+  return (
+    <section aria-label={`${title} aggregate report`} style={{ marginTop: '26px' }}>
+      <TableHeader title={title} count={plural(table.rows.length, 'request', 'requests')} filter={filter} setFilter={setFilter} csvUrl={csvUrl}
+        note={filter.trim() && table.total ? `Showing ${rows.length} of ${table.rows.length}; TOTAL still covers every request`
+          : 'Every request (HTTP requests and any other sampler), one row per label, over all its samples: JMeter\'s Aggregate Report.'} />
+      {table.rows.length === 0 ? <div style={emptyBox}>No requests in this file.</div> : (
+        <div style={tableBox}>
+          <table style={{ width: '100%', borderCollapse: 'separate', borderSpacing: 0 }} aria-label={`${name}: ${title}`}>
+            <SortableHead sort={sort} onSort={k => setSort(nextSort(k))} />
+            <tbody>
+              {rows.map(r => <tr key={r.label}>{KEYS.map(k => <td key={k} style={cellStyle(r, k, false)}>{shown(r, k)}</td>)}</tr>)}
+              {rows.length === 0 && <tr><td colSpan={KEYS.length} style={{ ...td, color: 'var(--text-muted)' }}>No label contains “{filter}”.</td></tr>}
+            </tbody>
+            {table.total && <TotalRow total={table.total} />}
+          </table>
+        </div>
+      )}
+    </section>
+  )
+}
+
+const OUTSIDE = 'Outside any transaction'
+
+/**
+ * Transaction-wise: each transaction's own row, then the requests that ran inside it with their
+ * numbers in that transaction. Sorting orders the transactions and, within each, its requests;
+ * the filter keeps a transaction whose name matches (with all its requests) or the requests that
+ * match. Requests that ran in no transaction come last. TOTAL covers the transactions.
+ */
+function TransactionWiseView({ table, csvUrl, name }: { table: AggregateTable; csvUrl: string | null; name: string }) {
+  const title = 'Transaction-wise'
+  const [sort, setSort] = useState<Sort>(null)
+  const [filter, setFilter] = useState('')
+  const [closed, setClosed] = useState<Set<string>>(new Set())
+  const grouped = table.children != null
+  const groups = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    const match = (r: AggregateRow) => !q || r.label.toLowerCase().includes(q)
+    const list = sortRows(table.rows, sort).map(tx => {
+      const kids = table.children?.[tx.label] ?? []
+      return { key: tx.label, tx: tx as AggregateRow | null, kids: sortRows(match(tx) ? kids : kids.filter(match), sort), all: kids.length, hit: match(tx) }
+    }).filter(g => g.hit || g.kids.length > 0)
+    const outside = (table.outside ?? []).filter(match)
+    if (outside.length) list.push({ key: OUTSIDE, tx: null, kids: sortRows(outside, sort), all: table.outside!.length, hit: true })
     return list
   }, [table, sort, filter])
 
-  const clickSort = (key: Key) => setSort(s =>
-    !s || s.key !== key ? { key, desc: key !== 'label' } : s.desc === (key !== 'label') ? { key, desc: !s.desc } : null)
+  const toggle = (key: string) => setClosed(c => { const n = new Set(c); if (n.has(key)) n.delete(key); else n.add(key); return n })
+  const allKeys = [...table.rows.map(r => r.label), ...(table.outside?.length ? [OUTSIDE] : [])]
+  const anyClosed = allKeys.some(k => closed.has(k))
+  const requests = Object.values(table.children ?? {}).reduce((n, kids) => n + kids.length, 0)
 
-  const cell = (r: AggregateRow, k: Key, total: boolean): React.CSSProperties => ({
-    ...td, ...(k === 'label' ? { minWidth: '240px', maxWidth: '460px', overflowWrap: 'anywhere' } : num),
-    ...(total ? { fontWeight: 600, color: 'var(--text-primary)' } : {}),
-    ...(k === 'error_rate' && r.error_rate > 0 ? { color: 'var(--danger)' } : {}),
-  })
+  const note = !grouped
+    ? 'This report was made before requests were listed under their transactions. Create it again from the JTL to see them.'
+    : filter.trim() ? `Showing ${groups.filter(g => g.tx).length} of ${table.rows.length} transactions; TOTAL still covers every transaction`
+      : 'Each transaction, then the requests that ran inside it, with their numbers in that transaction only. TOTAL covers the transactions.'
 
   return (
     <section aria-label={`${title} aggregate report`} style={{ marginTop: '22px' }}>
-      <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
-            {title} <span style={{ color: 'var(--text-muted)', fontWeight: 400, fontSize: '13px' }}>· {table.rows.length} {table.rows.length === 1 ? 'label' : 'labels'}</span>
-          </div>
-          <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
-            {filter.trim() && table.total ? `Showing ${rows.length} of ${table.rows.length}; TOTAL still covers every label` : note}
-          </div>
-        </div>
-        {table.rows.length > 0 && (
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-            <div style={{ position: 'relative' }}>
-              <Search size={13} style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
-              <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Filter labels" aria-label={`Filter ${title} labels`}
-                style={{ ...fieldStyle, width: '200px', padding: '7px 12px 7px 30px', fontSize: '13px', borderRadius: '999px' }} />
-            </div>
-            {csvUrl && <LinkBtn href={csvUrl} download label={`Download the ${title} table as CSV`}><Download size={13} /> Download CSV</LinkBtn>}
-          </div>
+      <TableHeader title={title} filter={filter} setFilter={setFilter} csvUrl={csvUrl} note={note}
+        count={`${plural(table.rows.length, 'transaction', 'transactions')}${grouped ? `, ${plural(requests, 'request row', 'request rows')}` : ''}`}>
+        {grouped && table.rows.length > 0 && (
+          <Btn small variant="ghost" onClick={() => setClosed(anyClosed ? new Set() : new Set(allKeys))}>
+            {anyClosed ? <><ChevronsUpDown size={13} /> Expand all</> : <><ChevronsDownUp size={13} /> Collapse all</>}
+          </Btn>
         )}
-      </div>
+      </TableHeader>
       {table.rows.length === 0 ? (
-        <div style={{ fontSize: '14px', color: 'var(--text-muted)', border: '1px dashed var(--border-strong)', borderRadius: '12px', padding: '16px' }}>{empty}</div>
+        <div style={emptyBox}>This file has no Transaction Controller samples, so there is no transaction-wise table. Every request is in the API-wise table.</div>
       ) : (
-        <div style={{ overflow: 'auto', maxHeight: '70vh', border: '1px solid var(--border)', borderRadius: '12px' }}>
+        <div style={tableBox}>
           <table style={{ width: '100%', borderCollapse: 'separate', borderSpacing: 0 }} aria-label={`${name}: ${title}`}>
-            <thead>
-              <tr>
-                {KEYS.map((k, i) => {
-                  const active = sort?.key === k
-                  return (
-                    <th key={k} style={{ ...th, ...(k === 'label' ? { textAlign: 'left' } : num), position: 'sticky', top: 0, zIndex: 1, background: 'var(--bg-elevated)', padding: 0 }}
-                      aria-sort={active ? (sort!.desc ? 'descending' : 'ascending') : 'none'}>
-                      <button onClick={() => clickSort(k)} title={`Sort by ${HEADINGS[i]}`}
-                        style={{ all: 'unset', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', padding: '9px 10px', width: '100%', boxSizing: 'border-box',
-                          justifyContent: k === 'label' ? 'flex-start' : 'flex-end', color: active ? 'var(--text-primary)' : 'var(--text-muted)' }}>
-                        {HEADINGS[i]}{active && (sort!.desc ? <ArrowDown size={12} /> : <ArrowUp size={12} />)}
-                      </button>
-                    </th>
-                  )
-                })}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map(r => (
-                <tr key={r.label}>{KEYS.map(k => <td key={k} style={cell(r, k, false)}>{shown(r, k)}</td>)}</tr>
-              ))}
-              {rows.length === 0 && (
-                <tr><td colSpan={KEYS.length} style={{ ...td, color: 'var(--text-muted)' }}>No label contains “{filter}”.</td></tr>
-              )}
-            </tbody>
-            {table.total && (
-              <tfoot>
-                <tr>
-                  {KEYS.map(k => (
-                    <td key={k} style={{ ...cell(table.total!, k, true), position: 'sticky', bottom: 0, background: 'var(--bg-elevated)', borderTop: '1px solid var(--border-strong)', borderBottom: 'none' }}>
-                      {shown(table.total!, k)}
-                    </td>
+            <SortableHead sort={sort} onSort={k => setSort(nextSort(k))} />
+            {groups.map(g => {
+              const open = !closed.has(g.key) || !!filter.trim()
+              const head: React.CSSProperties = { background: 'rgba(var(--fg-rgb),0.035)' }
+              return (
+                <tbody key={g.key} data-transaction={g.key}>
+                  <tr style={head}>
+                    {KEYS.map(k => k === 'label' && !grouped ? (
+                      <td key={k} style={cellStyle(g.tx!, k, true)}>{g.key}</td>
+                    ) : k === 'label' ? (
+                      <td key={k} style={{ ...cellStyle(g.tx ?? ({ error_rate: 0 } as AggregateRow), k, true), fontStyle: g.tx ? 'normal' : 'italic' }}>
+                        <button onClick={() => toggle(g.key)} aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} ${g.key}`}
+                          style={{ all: 'unset', cursor: 'pointer', display: 'inline-flex', alignItems: 'flex-start', gap: '6px' }}>
+                          <span style={{ display: 'inline-flex', marginTop: '2px', color: 'var(--text-muted)' }}>{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+                          <span>{g.tx ? g.tx.label : OUTSIDE}
+                            <span style={{ fontWeight: 400, fontSize: '11px', color: 'var(--text-muted)', marginLeft: '8px', fontStyle: 'normal' }}>
+                              {plural(g.all, 'request', 'requests')}
+                            </span>
+                          </span>
+                        </button>
+                      </td>
+                    ) : (
+                      <td key={k} style={cellStyle(g.tx ?? ({ error_rate: 0 } as AggregateRow), k, true)}>{g.tx ? shown(g.tx, k) : ''}</td>
+                    ))}
+                  </tr>
+                  {open && g.kids.map(r => (
+                    <tr key={r.label}>
+                      {KEYS.map(k => (
+                        <td key={k} style={{ ...cellStyle(r, k, false), ...(k === 'label' ? { paddingLeft: '34px' } : {}) }}>
+                          {shown(r, k)}
+                          {k === 'label' && r.kind === 'transaction' && (
+                            <span style={{ marginLeft: '8px', fontSize: '10px', padding: '1px 7px', borderRadius: '999px', border: '1px solid var(--border-strong)', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>transaction</span>
+                          )}
+                        </td>
+                      ))}
+                    </tr>
                   ))}
-                </tr>
-              </tfoot>
+                  {open && g.tx && g.all === 0 && grouped && (
+                    <tr><td colSpan={KEYS.length} style={{ ...td, paddingLeft: '34px', fontSize: '12px', color: 'var(--text-muted)' }}>No requests of this transaction are in the file.</td></tr>
+                  )}
+                </tbody>
+              )
+            })}
+            {groups.length === 0 && (
+              <tbody><tr><td colSpan={KEYS.length} style={{ ...td, color: 'var(--text-muted)' }}>No transaction or request contains “{filter}”.</td></tr></tbody>
             )}
+            {table.total && <TotalRow total={table.total} />}
           </table>
         </div>
       )}
@@ -156,7 +284,7 @@ function Notes({ report }: { report: AggregateReport }) {
       already part of their parent request. Turn on “List sub-results as APIs” to show them.</>)
   } else if (sub.labels.length) {
     items.push(<>{sub.labels.length} sub-result {sub.labels.length === 1 ? 'label is' : 'labels are'} listed as APIs (redirects and
-      embedded resources, such as <b>{sub.labels[0]}</b>). Their time is also part of their parent request, so the APIs TOTAL counts it twice.</>)
+      embedded resources, such as <b>{sub.labels[0]}</b>). Their time is also part of their parent request, so the API-wise TOTAL counts it twice.</>)
   }
   const empty = n.empty_transactions
   if (empty.samples && !empty.included) {
@@ -278,9 +406,9 @@ export default function AggregateReportPanel({ file, onFile }: { file: File | nu
   return (
     <>
       <p style={{ color: 'var(--text-secondary)', fontSize: '14px', lineHeight: 1.6, maxWidth: '820px', marginBottom: '20px' }}>
-        JMeter's Aggregate Report in two tables: the <b>APIs</b> (every sampler) and the <b>transactions</b> (Transaction
-        Controllers). Each number is computed the way JMeter's Aggregate Report listener computes it. Each table
-        downloads as the CSV its “Save Table Data” writes, and both download together as an Excel workbook.
+        JMeter's Aggregate Report in two tables. <b>Transaction-wise</b> lists each transaction with the requests
+        that ran inside it; <b>API-wise</b> lists every request. Each number is computed the way JMeter's Aggregate
+        Report listener computes it. Each table downloads as CSV, and both download together as an Excel workbook.
       </p>
 
       <Card style={{ marginBottom: '24px' }}>
@@ -338,12 +466,8 @@ export default function AggregateReportPanel({ file, onFile }: { file: File | nu
               )}
             </div>
             <Notes report={view} />
-            <AggregateTableView title="APIs" name={view.title} table={view.tables.apis} csvUrl={view.downloads?.apis_csv ?? null}
-              note="Every sampler (HTTP requests and any other sampler), one row per label"
-              empty="No API samples in this file." />
-            <AggregateTableView title="Transactions" name={view.title} table={view.tables.transactions} csvUrl={view.downloads?.transactions_csv ?? null}
-              note="Transaction Controllers, one row per controller"
-              empty="This file has no Transaction Controller samples, so there is no transactions table." />
+            <TransactionWiseView name={view.title} table={view.tables.transactions} csvUrl={view.downloads?.transactions_csv ?? null} />
+            <ApiWiseView name={view.title} table={view.tables.apis} csvUrl={view.downloads?.apis_csv ?? null} />
           </Card>
         </div>
       )}

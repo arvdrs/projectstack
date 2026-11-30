@@ -1707,11 +1707,14 @@ export interface AggregateRow {
   received_kbps: number
   sent_kbps: number
   shown?: { error: string; throughput: string; received: string; sent: string }   // as JMeter's table shows them
+  kind?: 'request' | 'transaction'   // rows inside a transaction: a request, or a transaction nested in it
 }
 
 export interface AggregateTable {
   rows: AggregateRow[]
   total: AggregateRow | null
+  children?: Record<string, AggregateRow[]>   // transaction-wise: each transaction's requests (their samples in it)
+  outside?: AggregateRow[]                    // transaction-wise: requests that ran in no transaction
 }
 
 export interface AggregateReport {

@@ -1,6 +1,6 @@
 """
-JMeter's Aggregate Report for a result file (JTL), as two tables: the APIs (samplers) and
-the transactions (Transaction Controller samples).
+JMeter's Aggregate Report for a result file (JTL), as two tables: transaction-wise (each
+Transaction Controller, with the requests that ran inside it) and API-wise (every request).
 
 Every number follows JMeter 5.6's Aggregate Report listener: StatVisualizer, with one
 SamplingStatCalculator per label and one for the TOTAL row. A table therefore shows what
@@ -36,8 +36,12 @@ How the samples are split between the two tables:
   * Samples with a negative elapsed time are left out. JMeter writes one when a test
     stops in the middle of a Transaction Controller.
 
-The CSV downloads are byte for byte what the listener's "Save Table Data" writes with
-"Save Table Header" on. tests/jmeter_aggregate.groovy runs JMeter's own classes to check it.
+Transaction-wise, each transaction's requests have their own rows, with the same numbers
+computed over that request's samples inside that transaction only (see _TransactionGrouper).
+
+The API-wise CSV is byte for byte what the listener's "Save Table Data" writes with "Save
+Table Header" on, and so are the transaction rows. tests/jmeter_aggregate.groovy runs JMeter's
+own classes to check it.
 """
 
 from __future__ import annotations
@@ -124,6 +128,21 @@ class _Calc:
         self.first = min(self.first, other.first)
         self.end = max(self.end, other.end)
 
+    def without(self, parts: list[_Calc], first: int, end: int) -> _Calc:
+        """These samples less those in `parts` (a subset of them), whose own span is first..end."""
+        c = _Calc()
+        c.count = self.count - sum(p.count for p in parts)
+        c.sum = self.sum - sum(p.sum for p in parts)
+        values = Counter(self.values)
+        for p in parts:
+            values.subtract(p.values)
+        c.values = +values                        # drops what is left at zero
+        c.errors = self.errors - sum(p.errors for p in parts)
+        c.bytes = self.bytes - sum(p.bytes for p in parts)
+        c.sent = self.sent - sum(p.sent for p in parts)
+        c.first, c.end = first, end
+        return c
+
     def row(self, label: str) -> dict[str, Any]:
         n = self.count
         keys = sorted(self.values)
@@ -166,7 +185,7 @@ def _java_round(x: float) -> int:
 # Reading the file
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(slots=True)
 class _Sample:
     ts: int
     elapsed: int
@@ -178,6 +197,7 @@ class _Sample:
     sent: int
     sample_count: int
     kind: str                     # XML only: transaction | request | subresult; "" for CSV
+    is_tc: bool = False           # a Transaction Controller sample
 
 
 def _int(text: str) -> int:
@@ -301,13 +321,123 @@ class _SubresultFinder:
 
 
 # ---------------------------------------------------------------------------
+# Requests inside transactions
+# ---------------------------------------------------------------------------
+
+class _TransactionGrouper:
+    """
+    Which requests ran inside which transaction, for the transaction-wise table.
+
+    JMeter writes a sample when it ends. With "Generate parent sample" off (and in XML files,
+    which nest them), a Transaction Controller sample therefore comes after its requests, and
+    it owns the requests on its thread written before it that started at or after its start.
+    Each request goes to the innermost transaction; a transaction inside another is listed in
+    the outer one as well. With "Generate parent sample" on, a CSV file has the transaction
+    first: a request that starts inside the thread's latest transaction belongs to it.
+    Requests that no transaction claims are outside any transaction.
+
+    A transaction can count samples the file does not have (a script sampler whose result is
+    not saved, for one): its message says 6 while 5 requests are in the file. The table shows
+    the requests that are in the file.
+    """
+    WAITING = 1024      # samples per thread waiting for the transaction written after them
+
+    class _Thread:
+        __slots__ = ("waiting", "last")
+
+        def __init__(self) -> None:
+            self.waiting: deque = deque()                 # samples no transaction has claimed yet
+            self.last: tuple[str, int, int] | None = None  # the latest transaction: label, start, end
+
+    def __init__(self) -> None:
+        self.children: dict[str, dict[str, _Calc]] = {}   # transaction -> label -> its samples inside it
+        # Requests in no transaction: only their span is kept as they go; the rest of their row is the
+        # label's whole row less its samples inside transactions (see outside()), which saves counting
+        # them twice in files with few or no transactions
+        self.spans: dict[str, list[int]] = {}
+        self.threads: dict[str, _TransactionGrouper._Thread] = {}
+
+    def add(self, s: _Sample) -> None:
+        t = self.threads.get(s.thread)
+        if t is None:
+            t = self.threads[s.thread] = self._Thread()
+        waiting, last = t.waiting, t.last
+        if not s.is_tc:
+            if last is not None and last[1] <= s.ts < last[2]:     # inside a transaction written first
+                self._count(self.children.setdefault(last[0], {}), s)
+                return
+            if len(waiting) >= self.WAITING:
+                self._outside(waiting.popleft())
+            waiting.append(s)
+            return
+        claimed = []
+        if waiting and waiting[-1].ts >= s.ts:
+            # It claims what was written since it started. A thread runs one sample at a time,
+            # so that is the end of the list: take it from there, then count it in order.
+            while waiting and waiting[-1].ts >= s.ts:
+                claimed.append(waiting.pop())
+            mine = self.children.setdefault(s.label, {})
+            for w in reversed(claimed):
+                self._count(mine, w)
+        if last is not None and not claimed and last[1] <= s.ts < last[2]:
+            self._count(self.children.setdefault(last[0], {}), s)
+        else:
+            if len(waiting) >= self.WAITING:
+                self._outside(waiting.popleft())
+            waiting.append(s)
+        # Only a transaction written before its requests ("Generate parent sample") takes the ones
+        # that follow it. One that claimed requests had them written first, and the next request can
+        # start a millisecond before its timeStamp + elapsed (JMeter rounds both), so it takes none.
+        # An outer transaction starting in the same millisecond as the inner one written before it
+        # claims that one, and so is not taken for a request inside it. (A file sorted by time after
+        # the test splits a transaction's requests around its row: those after it count as outside.)
+        t.last = None if claimed else (s.label, s.ts, s.ts + s.elapsed)
+
+    def outside(self, calcs: dict[str, _Calc]) -> dict[str, _Calc]:
+        """Once the file is read: each request's samples in no transaction, in the order labels first appear."""
+        for t in self.threads.values():
+            for w in t.waiting:
+                self._outside(w)
+        self.threads.clear()
+        out = {}
+        for label, calc in calcs.items():
+            span = self.spans.get(label)
+            if span:
+                inside = [rows[label] for rows in self.children.values() if label in rows]
+                out[label] = calc.without(inside, span[0], span[1])
+        return out
+
+    @staticmethod
+    def _count(rows: dict[str, _Calc], s: _Sample) -> None:
+        calc = rows.get(s.label)
+        if calc is None:
+            calc = rows[s.label] = _Calc()
+        calc.add(s.ts, s.elapsed, s.ok, s.received, s.sent, s.sample_count)
+
+    def _outside(self, s: _Sample) -> None:
+        if s.is_tc:                                     # a transaction in no other one is just a transaction
+            return
+        span = self.spans.get(s.label)
+        end = s.ts + s.elapsed
+        if span is None:
+            self.spans[s.label] = [s.ts, end]
+        else:
+            if s.ts < span[0]:
+                span[0] = s.ts
+            if end > span[1]:
+                span[1] = end
+
+
+# ---------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------
 
 def build_aggregate(path: Path, options: AggregateOptions | None = None, log: Log = print) -> dict[str, Any]:
     """
     The two tables for a JTL (CSV with or without a header row, or XML; optionally gzipped):
-    {"apis": {"rows", "total"}, "transactions": {"rows", "total"}, "notes", "summary"}.
+    {"apis": {"rows", "total"}, "transactions": {"rows", "total", "children", "outside"}, "notes",
+    "summary"}. children maps each transaction to the rows of the requests inside it; outside has
+    the rows of requests in no transaction.
     """
     options = options or AggregateOptions()
     try:
@@ -322,6 +452,7 @@ def build_aggregate(path: Path, options: AggregateOptions | None = None, log: Lo
     transaction_labels: set[str] = set()
     xml_subresult_labels: set[str] = set()
     finder = _SubresultFinder()                   # CSV: XML files nest their sub-results
+    grouper = _TransactionGrouper()
     empty: Counter[str] = Counter()               # empty transaction samples per label
     negative = 0
     read = 0
@@ -330,7 +461,7 @@ def build_aggregate(path: Path, options: AggregateOptions | None = None, log: Lo
         read += 1
         if read % PROGRESS_EVERY == 0:
             log(f"Read {read:,} samples …")
-        is_tc = s.message.startswith(TC_MESSAGE)
+        is_tc = s.is_tc = s.message.startswith(TC_MESSAGE)
         if is_tc:
             transaction_labels.add(s.label)
             if not options.include_empty_transactions and s.message.startswith(EMPTY_TC_MESSAGE):
@@ -347,6 +478,7 @@ def build_aggregate(path: Path, options: AggregateOptions | None = None, log: Lo
         if calc is None:
             calc = calcs[s.label] = _Calc()
         calc.add(s.ts, s.elapsed, s.ok, s.received, s.sent, s.sample_count)
+        grouper.add(s)
 
     if read == 0:
         raise AggregateError(f"{path.name}: no samples found")
@@ -366,15 +498,23 @@ def build_aggregate(path: Path, options: AggregateOptions | None = None, log: Lo
             total.merge(calcs[lb])
         return {"rows": [calcs[lb].row(lb) for lb in labels], "total": total.row(TOTAL_LABEL)}
 
+    def inside(rows: dict[str, _Calc]) -> list[dict[str, Any]]:
+        return [{**c.row(lb), "kind": "transaction" if lb in transaction_labels else "request"}
+                for lb, c in rows.items() if options.include_subresults or lb not in subresults]
+
     tx = [lb for lb in calcs if lb in transaction_labels]
     apis = [lb for lb in calcs if lb not in transaction_labels and (options.include_subresults or lb not in subresults)]
+    transactions = table(tx)
+    if tx:                       # transaction-wise: each transaction's requests, and those in none
+        transactions["children"] = {t: inside(grouper.children.get(t, {})) for t in tx}
+        transactions["outside"] = inside(grouper.outside(calcs))
     everything = _Calc()
     for c in calcs.values():
         everything.merge(c)
     sub_listed = [lb for lb in calcs if lb in subresults]
     return {
         "apis": table(apis),
-        "transactions": table(tx),
+        "transactions": transactions,
         "notes": {
             "subresults": {"included": options.include_subresults, "labels": sub_listed,
                            "samples": sum(calcs[lb].count for lb in sub_listed)},
@@ -455,6 +595,42 @@ def table_csv(table: dict[str, Any]) -> str:
 
 XLSX_FORMATS = [None, "#,##0", "#,##0", "#,##0", "#,##0", "#,##0", "#,##0", "#,##0", "#,##0",
                 "0.00%", "0.00", "0.00", "0.00"]
+
+# Transaction-wise: which transaction a row belongs to, and the request ("" on the transaction's own row)
+TRANSACTION_COLUMNS = ["Transaction", "Request", *COLUMNS[1:]]
+TRANSACTION_XLSX_FORMATS = [None, *XLSX_FORMATS]
+OUTSIDE_LABEL = "Outside any transaction"
+
+
+def transaction_rows(table: dict[str, Any]) -> list[tuple[str, str, dict[str, Any], str]]:
+    """The transaction-wise table in order, as (transaction, request, row, kind): each transaction
+    then its requests, the requests outside any transaction, and TOTAL (over the transactions)."""
+    out: list[tuple[str, str, dict[str, Any], str]] = []
+    children = table.get("children") or {}
+    for r in table["rows"]:
+        out.append((r["label"], "", r, "transaction"))
+        out += [(r["label"], c["label"], c, "request") for c in children.get(r["label"], [])]
+    out += [(OUTSIDE_LABEL, c["label"], c, "outside") for c in table.get("outside") or []]
+    if table.get("total"):
+        out.append((TOTAL_LABEL, "", table["total"], "total"))
+    return out
+
+
+def transaction_csv(table: dict[str, Any]) -> str:
+    """The transaction-wise table as CSV: JMeter's columns and number formats, after Transaction and Request."""
+    lines = [",".join(_quote(h) for h in TRANSACTION_COLUMNS)]
+    lines += [",".join(_quote(v) for v in [tx, req, *saved_values(row)[1:]]) for tx, req, row, _ in transaction_rows(table)]
+    return "\n".join(lines) + "\n"
+
+
+def transaction_cells(table: dict[str, Any]) -> tuple[list[list[Any]], set[int]]:
+    """The transaction-wise table as spreadsheet cells, and the rows to show in bold (transactions, TOTAL)."""
+    cells, bold = [], set()
+    for i, (tx, req, r, kind) in enumerate(transaction_rows(table)):
+        cells.append([tx, req, *table_cells({"rows": [r], "total": None})[0][1:]])
+        if kind in ("transaction", "total"):
+            bold.add(i)
+    return cells, bold
 
 
 def table_cells(table: dict[str, Any]) -> list[list[Any]]:

@@ -14,7 +14,7 @@ import AggregateReportPanel from '../components/reports/AggregateReportPanel'
 const fade = { initial: { opacity: 0, y: 12 }, animate: { opacity: 1, y: 0, transition: { duration: 0.3 } } }
 const TABS = [
   { id: 'html', label: 'HTML Report', sub: "JMeter's dashboard and graphs", Icon: FileBarChart },
-  { id: 'aggregate', label: 'Aggregate Report', sub: 'APIs and transactions tables', Icon: Table2 },
+  { id: 'aggregate', label: 'Aggregate Report', sub: 'Transaction-wise and API-wise', Icon: Table2 },
 ] as const
 
 export default function ReportsPage() {
@@ -31,7 +31,7 @@ export default function ReportsPage() {
         </h1>
         <p style={{ color: 'var(--text-secondary)', fontSize: '15px', lineHeight: 1.6, maxWidth: '760px', marginBottom: '8px' }}>
           Upload a JMeter result file (JTL) and get JMeter's own reports for it: the HTML dashboard, or the Aggregate
-          Report for the APIs and the transactions. Nothing leaves this machine.
+          Report transaction-wise and API-wise. Nothing leaves this machine.
         </p>
         <p style={{ color: 'var(--text-muted)', fontSize: '13px', marginBottom: '24px' }}>
           Want a verdict against an SLA, findings and run comparisons instead?{' '}

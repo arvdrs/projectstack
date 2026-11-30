@@ -19,7 +19,8 @@ import pytest
 
 from projectstack.results.xlsx import Sheet, workbook
 from projectstack.runner.aggregate_report import (
-    COLUMNS, AggregateError, AggregateOptions, build_aggregate, saved_values, shown_values, table_csv,
+    COLUMNS, OUTSIDE_LABEL, TRANSACTION_COLUMNS, AggregateError, AggregateOptions, build_aggregate, saved_values,
+    shown_values, table_csv, transaction_csv,
 )
 from projectstack.runner.jmeter_runner import find_jmeter
 from tests.jtl_synth import START_MS, TC_MSG, flow_samples, sample, write_csv, write_xml
@@ -206,6 +207,131 @@ def test_a_cut_off_last_line_is_skipped(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Transaction-wise: the requests inside each transaction
+# ---------------------------------------------------------------------------
+
+def _tc(ts, elapsed, label, thread, kids, failed=0):
+    s = sample(ts, elapsed, label, thread, 2, ok=not failed, msg=TC_MSG.format(n=kids, f=failed))
+    s["dataType"] = ""
+    return s
+
+
+def _journey(users=2, iterations=6) -> list[dict]:
+    """As JMeter writes it with "Generate parent sample" off: each sample when it ends, so a Transaction
+    Controller's row comes after its requests; its timeStamp is its first request's start and its elapsed
+    the sum of theirs (gaps and timers excluded). Per iteration: Ping (in no transaction); Checkout with
+    Cart and Pay; Express with Pay on odd iterations; Outer, starting in the same millisecond as the Inner
+    transaction inside it (Step A), then Step B."""
+    rows = []
+    for u in range(users):
+        thread, t = f"Shop 1-{u + 1}", START_MS + u * 997
+        for i in range(iterations):
+            rows.append(sample(t, 40 + i, "Ping", thread, users))
+            t += 100
+            start, total, failed = t, 0, 0
+            for label, el in (("Cart", 120 + 7 * i + u), ("Pay", 300 + 11 * i + 3 * u)):
+                bad = label == "Pay" and (i + u) % 4 == 0
+                rows.append(sample(t, el, label, thread, users, ok=not bad, code="500" if bad else "200"))
+                t, total, failed = t + el + 30, total + el, failed + bad
+            rows.append(_tc(start, total, "Checkout", thread, 2, failed))
+            if i % 2:
+                rows.append(sample(t, 90 + i, "Pay", thread, users))
+                rows.append(_tc(t, 90 + i, "Express", thread, 1))
+                t += 150
+            start = t
+            rows.append(sample(t, 50 + i, "Step A", thread, users))
+            rows.append(_tc(start, 50 + i, "Inner", thread, 1))
+            t += 60 + i
+            rows.append(sample(t, 70, "Step B", thread, users))
+            rows.append(_tc(start, 50 + i + 70, "Outer", thread, 2))
+            t += 400
+    return rows
+
+
+def _kids(report, tx):
+    return [(c["label"], c["samples"], c["kind"]) for c in report["transactions"]["children"][tx]]
+
+
+def test_requests_are_listed_under_their_transaction(tmp_path):
+    report = build_aggregate(write_csv(tmp_path / "r.jtl", _journey()), log=lambda m: None)
+    tx = report["transactions"]
+    assert [r["label"] for r in tx["rows"]] == ["Checkout", "Inner", "Outer", "Express"]    # as they first appear
+    assert _kids(report, "Checkout") == [("Cart", 12, "request"), ("Pay", 12, "request")]
+    assert _kids(report, "Express") == [("Pay", 6, "request")]                 # the same request, in another transaction
+    assert _kids(report, "Inner") == [("Step A", 12, "request")]
+    assert _kids(report, "Outer") == [("Inner", 12, "transaction"), ("Step B", 12, "request")]   # innermost first
+    assert [(c["label"], c["samples"]) for c in tx["outside"]] == [("Ping", 12)]
+    # A request's row in a transaction covers its samples there only; API-wise covers them all
+    pay = next(r for r in report["apis"]["rows"] if r["label"] == "Pay")
+    assert pay["samples"] == 18 and tx["children"]["Checkout"][1]["error_rate"] > 0 == tx["children"]["Express"][0]["error_rate"]
+
+
+def test_a_request_starting_a_millisecond_before_a_transaction_ends_is_not_in_it(tmp_path):
+    """JMeter rounds timeStamp and elapsed to milliseconds: a transaction's timeStamp + elapsed can be a
+    millisecond after the next request starts. A transaction that claimed its requests takes no more."""
+    t, th = START_MS, "Shop 1-1"
+    rows = [sample(t, 100, "Cart", th, 1), _tc(t, 101, "Checkout", th, 1), sample(t + 100, 20, "Ping", th, 1)]
+    report = build_aggregate(write_csv(tmp_path / "r.jtl", rows), log=lambda m: None)
+    assert _kids(report, "Checkout") == [("Cart", 1, "request")]
+    assert [c["label"] for c in report["transactions"]["outside"]] == ["Ping"]
+
+
+def test_generate_parent_sample_files(tmp_path):
+    """With "Generate parent sample" on, a CSV file has the transaction first, then its requests."""
+    rows = []
+    for i in range(4):
+        t, th = START_MS + i * 2000, f"Shop 1-{i % 2 + 1}"
+        rows += [_tc(t, 330, "Login", th, 2), sample(t, 100, "Login page", th, 1), sample(t + 130, 200, "Login submit", th, 1),
+                 sample(t + 900, 30, "Ping", th, 1)]
+    report = build_aggregate(write_csv(tmp_path / "r.jtl", rows), log=lambda m: None)
+    assert _kids(report, "Login") == [("Login page", 4, "request"), ("Login submit", 4, "request")]
+    assert [c["label"] for c in report["transactions"]["outside"]] == ["Ping"]
+
+
+def test_xml_nests_requests_in_their_transaction(tmp_path):
+    rows = []
+    for i in range(3):
+        t, th = START_MS + i * 2000, "Shop 1-1"
+        kids = [sample(t, 100, "Login page", th, 1), sample(t + 130, 200, "Login submit", th, 1)]
+        parent = _tc(t, 330, "Login", th, 2)
+        parent["children"] = kids
+        rows += [parent, sample(t + 900, 30, "Ping", th, 1)]
+    report = build_aggregate(write_xml(tmp_path / "r.xml", rows), log=lambda m: None)
+    assert _kids(report, "Login") == [("Login page", 3, "request"), ("Login submit", 3, "request")]
+    assert [c["label"] for c in report["transactions"]["outside"]] == ["Ping"]
+
+
+def test_transaction_wise_csv_layout(tmp_path):
+    report = build_aggregate(write_csv(tmp_path / "r.jtl", _journey()), log=lambda m: None)
+    lines = transaction_csv(report["transactions"]).splitlines()
+    assert lines[0] == ",".join(TRANSACTION_COLUMNS)
+    first = [ln.split(",")[:3] for ln in lines[1:4]]
+    assert first == [["Checkout", "", "12"], ["Checkout", "Cart", "12"], ["Checkout", "Pay", "12"]]
+    assert lines[-2].startswith(f"{OUTSIDE_LABEL},Ping,12,") and lines[-1].startswith("TOTAL,,")
+    # Every row carries JMeter's number formats: the transaction's own row is its API-style row, label moved
+    checkout = report["transactions"]["rows"][0]
+    assert lines[1] == "Checkout,," + ",".join(saved_values(checkout)[1:])
+
+
+@needs_jmeter
+def test_request_rows_in_transactions_are_what_jmeter_saves(tmp_path):
+    """Each request row in a transaction is JMeter's Aggregate Report of exactly that request's samples there."""
+    rows = _journey(users=3, iterations=8)
+    report = build_aggregate(write_csv(tmp_path / "r.jtl", rows), log=lambda m: None)
+    # Which samples are in which transaction, by construction of _journey (per thread, in order)
+    inside: dict[str, list[dict]] = {"Checkout": [], "Express": []}
+    for i, r in enumerate(rows):
+        if r["label"] in ("Cart", "Pay"):
+            nxt = next(x for x in rows[i + 1:] if x["threadName"] == r["threadName"] and x["responseMessage"].startswith("Number"))
+            inside[nxt["label"]].append(r)
+    pairs = [(write_csv(tmp_path / f"{tx}.jtl", kids), tmp_path / f"{tx}.jmeter.csv") for tx, kids in inside.items()]
+    _jmeter(tmp_path, pairs)
+    for (tx, _), (_, expected) in zip(inside.items(), pairs):
+        jmeter_rows = expected.read_text(encoding="utf-8").splitlines()[1:-1]          # without the header and TOTAL
+        assert jmeter_rows == [",".join(saved_values(c)) for c in report["transactions"]["children"][tx]], tx
+
+
+# ---------------------------------------------------------------------------
 # Formats
 # ---------------------------------------------------------------------------
 
@@ -312,18 +438,26 @@ def test_upload_build_view_download_delete(client, tmp_path):
     assert full["columns"] == COLUMNS
     assert full["tables"]["apis"]["total"]["shown"]["throughput"].endswith(("/sec", "/min", "/hour"))
     expected = build_aggregate(src, log=lambda m: None)
-    for key in ("apis", "transactions"):
+    kid = full["tables"]["transactions"]["children"]["Login"][0]
+    assert kid["label"] == "Login page" and kid["shown"]["error"].endswith("%")    # request rows have display values too
+    for key, name, body in (("transactions", "transaction-wise", transaction_csv(expected["transactions"])),
+                            ("apis", "api-wise", table_csv(expected["apis"]))):
         d = client.get(full["downloads"][f"{key}_csv"])
         assert d.status_code == 200
-        assert d.content.decode() == table_csv(expected[key])
-        assert f'filename="Checkout-nightly-142_aggregate_{key}.csv"' in d.headers["content-disposition"]
+        assert d.content.decode() == body
+        assert f'filename="Checkout-nightly-142_aggregate_{name}.csv"' in d.headers["content-disposition"]
 
     x = client.get(full["downloads"]["xlsx"])
     assert x.status_code == 200 and 'filename="Checkout-nightly-142_aggregate_report.xlsx"' in x.headers["content-disposition"]
     z = zipfile.ZipFile(io.BytesIO(x.content))
     names = [s.get("name") for s in ET.fromstring(z.read("xl/workbook.xml")).iter(f"{{{NS['m']}}}sheet")]
-    assert names == ["APIs", "Transactions"]
-    apis = _sheet(z, 1)
+    assert names == ["Transaction-wise", "API-wise"]
+    tx_sheet = _sheet(z, 1)
+    assert [v for _, v in tx_sheet[0]] == TRANSACTION_COLUMNS
+    assert [v for _, v in tx_sheet[1]][:3] == ["Login", "", "24"]                     # the transaction's own row
+    assert [v for _, v in tx_sheet[2]][:2] == ["Login", "Login page"]                 # then its requests
+    assert tx_sheet[-1][0][1] == "TOTAL"
+    apis = _sheet(z, 2)
     assert [v for _, v in apis[0]] == COLUMNS
     assert [v for _, v in apis[1]][:3] == [expected["apis"]["rows"][0]["label"], str(expected["apis"]["rows"][0]["samples"]),
                                            str(expected["apis"]["rows"][0]["average"])]

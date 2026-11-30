@@ -1,8 +1,9 @@
 """
 JMeter Aggregate Reports in the web app: upload a result file (JTL) and get JMeter's
-Aggregate Report for it as two tables, the APIs and the transactions, each downloadable as
-the CSV JMeter's "Save Table Data" writes, and both together as an Excel workbook. Part of
-Reports, next to the HTML report; it needs neither JMeter nor ClickHouse.
+Aggregate Report for it as two tables. Transaction-wise has each transaction with the requests
+that ran inside it; API-wise has every request, as the CSV JMeter's "Save Table Data" writes.
+Each downloads as CSV, and both together as an Excel workbook. Part of Reports, next to the
+HTML report; it needs neither JMeter nor ClickHouse.
 
 Each report is a folder under REPORTS_DIR:
     <id>/meta.json      title, source file, options, status, progress, summary, notes
@@ -29,13 +30,14 @@ from fastapi.responses import Response
 from projectstack.results.ingest import IngestError, sniff
 from projectstack.results.xlsx import Sheet, workbook
 from projectstack.runner.aggregate_report import (
-    COLUMNS, XLSX_FORMATS, AggregateError, AggregateOptions, build_aggregate, shown_values, table_cells, table_csv,
+    COLUMNS, TRANSACTION_COLUMNS, TRANSACTION_XLSX_FORMATS, XLSX_FORMATS, AggregateError, AggregateOptions,
+    build_aggregate, shown_values, table_cells, table_csv, transaction_cells, transaction_csv,
 )
 
 router = APIRouter(prefix="/api/aggregate-reports", tags=["aggregate-reports"])
 
 REPORTS_DIR = Path.home() / ".projectstack" / "aggregate-reports"
-TABLES = {"apis": "APIs", "transactions": "Transactions"}
+TABLES = {"transactions": "Transaction-wise", "apis": "API-wise"}     # key in tables.json -> name in files
 
 _ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 _active: dict[str, dict[str, Any]] = {}       # id -> meta of reports queued or being built
@@ -240,7 +242,8 @@ def get_report(report_id: str, tables: bool = False) -> dict[str, Any]:
     if tables and meta.get("status") == "done":
         data = _tables(report_id)
         for t in data.values():
-            for row in [*t["rows"], *([t["total"]] if t.get("total") else [])]:
+            kids = [c for rows in (t.get("children") or {}).values() for c in rows]
+            for row in [*t["rows"], *([t["total"]] if t.get("total") else []), *kids, *(t.get("outside") or [])]:
                 row["shown"] = shown_values(row)
         out["tables"] = data
         out["columns"] = COLUMNS
@@ -249,31 +252,45 @@ def get_report(report_id: str, tables: bool = False) -> dict[str, Any]:
 
 @router.get("/{report_id}/{table}.csv")
 def download_csv(report_id: str, table: str) -> Response:
-    """One table as JMeter's Aggregate Report saves it (Save Table Data, with the header)."""
+    """
+    transactions.csv: transaction-wise, each transaction then the requests inside it (Transaction
+    and Request columns before JMeter's). apis.csv: API-wise, exactly as JMeter's Aggregate Report
+    saves it (Save Table Data, with the header).
+    """
     _folder(report_id)
     if table not in TABLES:
-        raise HTTPException(status_code=404, detail="Use apis.csv or transactions.csv")
+        raise HTTPException(status_code=404, detail="Use transactions.csv or apis.csv")
     data = _tables(report_id)[table]
     if not data["rows"]:
-        raise HTTPException(status_code=404, detail=f"This file has no {TABLES[table].lower()}")
+        raise HTTPException(status_code=404, detail="This file has no transactions" if table == "transactions"
+                            else "This file has no requests")
     meta = _read_meta(report_id) or {}
-    name = f"{_slug(meta.get('title') or '')}_aggregate_{table}.csv"
-    return Response(table_csv(data).encode("utf-8"), media_type="text/csv; charset=utf-8",
+    name = f"{_slug(meta.get('title') or '')}_aggregate_{TABLES[table].lower()}.csv"
+    body = transaction_csv(data) if table == "transactions" else table_csv(data)
+    return Response(body.encode("utf-8"), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/{report_id}/aggregate.xlsx")
 def download_xlsx(report_id: str) -> Response:
-    """Both tables in one Excel workbook: an APIs sheet and a Transactions sheet."""
+    """Both tables in one Excel workbook: a Transaction-wise sheet and an API-wise sheet."""
     _folder(report_id)
     data = _tables(report_id)
     meta = _read_meta(report_id) or {}
-    sheets = []
-    for key, title in TABLES.items():
-        cells = table_cells(data[key])
-        widths = [min(80, max([len(COLUMNS[0])] + [len(str(r[0])) for r in cells]) + 2)] + [12.0] * (len(COLUMNS) - 1)
-        sheets.append(Sheet(title, COLUMNS, cells, XLSX_FORMATS, widths,
-                            bold_rows={len(cells) - 1} if data[key].get("total") else set()))
+
+    def width(cells: list[list[Any]], col: int, heading: str) -> float:
+        return min(80, max([len(heading)] + [len(str(r[col])) for r in cells]) + 2)
+
+    tx_cells, tx_bold = transaction_cells(data["transactions"])
+    api_cells = table_cells(data["apis"])
+    sheets = [
+        Sheet(TABLES["transactions"], TRANSACTION_COLUMNS, tx_cells, TRANSACTION_XLSX_FORMATS,
+              [width(tx_cells, 0, TRANSACTION_COLUMNS[0]), width(tx_cells, 1, TRANSACTION_COLUMNS[1])]
+              + [12.0] * (len(TRANSACTION_COLUMNS) - 2), bold_rows=tx_bold),
+        Sheet(TABLES["apis"], COLUMNS, api_cells, XLSX_FORMATS,
+              [width(api_cells, 0, COLUMNS[0])] + [12.0] * (len(COLUMNS) - 1),
+              bold_rows={len(api_cells) - 1} if data["apis"].get("total") else set()),
+    ]
     name = f"{_slug(meta.get('title') or '')}_aggregate_report.xlsx"
     return Response(workbook(sheets),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
