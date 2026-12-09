@@ -47,6 +47,29 @@ def _iter_elements(root: ET.Element):
         yield from _iter_elements(child)
 
 
+# Extractors that store their result in the variable named by one property
+_REF_PROPS = {
+    "JSONPostProcessor": "JSONPostProcessor.referenceNames",
+    "RegexExtractor": "RegexExtractor.refname",
+    "HtmlExtractor": "HtmlExtractor.refname",
+    "BoundaryExtractor": "BoundaryExtractor.refname",
+}
+
+
+def _extracted_names(el: ET.Element) -> list[str]:
+    """The C_* / other variable names an extractor element defines ([] for anything else)."""
+    if el.tag in _REF_PROPS:
+        ref = el.find(f"stringProp[@name='{_REF_PROPS[el.tag]}']")
+        ref_text = (ref.text or "").strip() if ref is not None else ""
+        return [ref_text] if ref_text else []
+    if el.tag == "JSR223PostProcessor":
+        # Variable names from vars.put("C_VAR", ...) in Groovy scripts
+        script_el = el.find("stringProp[@name='script']")
+        script_text = script_el.text or "" if script_el is not None else ""
+        return re.findall(r'vars\.put\("(C_[A-Z0-9_]+)"', script_text)
+    return []
+
+
 def _children(el: ET.Element) -> list[ET.Element]:
     return list(el)
 
@@ -159,18 +182,7 @@ def _check_variable_resolution(root: ET.Element) -> list[ValidationError]:
 
     for el in _iter_elements(root):
         text = el.text or ""
-        # Extractor declarations
-        if el.tag in ("JSONPostProcessor",):
-            ref = el.find("stringProp[@name='JSONPostProcessor.referenceNames']")
-            ref_text = (ref.text or "").strip() if ref is not None else ""
-            if ref_text:
-                extracted.add(ref_text)
-        if el.tag == "JSR223PostProcessor":
-            # Extract variable names from vars.put("C_VAR", ...) in Groovy scripts
-            script_el = el.find("stringProp[@name='script']")
-            script_text = script_el.text or "" if script_el is not None else ""
-            for m in re.finditer(r'vars\.put\("(C_[A-Z0-9_]+)"', script_text):
-                extracted.add(m.group(1))
+        extracted.update(_extracted_names(el))
 
         # Usage references in any text or attribute value
         for var in _VAR_RE.findall(text):
@@ -200,17 +212,8 @@ def _check_duplicate_variables(root: ET.Element) -> list[ValidationError]:
     seen: dict[str, int] = {}
 
     for el in _iter_elements(root):
-        if el.tag == "JSONPostProcessor":
-            ref = el.find("stringProp[@name='JSONPostProcessor.referenceNames']")
-            ref_text = (ref.text or "").strip() if ref is not None else ""
-            if ref_text:
-                seen[ref_text] = seen.get(ref_text, 0) + 1
-        if el.tag == "JSR223PostProcessor":
-            script_el = el.find("stringProp[@name='script']")
-            script_text = script_el.text or "" if script_el is not None else ""
-            for m in re.finditer(r'vars\.put\("(C_[A-Z0-9_]+)"', script_text):
-                vname = m.group(1)
-                seen[vname] = seen.get(vname, 0) + 1
+        for vname in _extracted_names(el):
+            seen[vname] = seen.get(vname, 0) + 1
 
     for name, count in seen.items():
         if count > 1:
