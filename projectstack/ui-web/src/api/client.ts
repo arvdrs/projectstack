@@ -351,6 +351,8 @@ export interface Settings {
   default_rampup: string
   default_loops: string
   grafana_url: string
+  grafana_ui_url?: string
+  monitoring_mode?: string
   gmail_address: string
   gmail_app_password: string
   aws_profile?: string
@@ -610,6 +612,95 @@ export async function runTest(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   })
+}
+
+// Live monitoring: InfluxDB + Grafana, set up after correlation
+export interface MonitoringStatus {
+  mode: '' | 'local' | 'external'
+  enabled: boolean            // scripts generated now get the InfluxDB Backend Listener
+  write_url: string
+  dashboard_url: string
+  local: {
+    supported: boolean        // false in Docker
+    influxd: string | null
+    grafana: string | null
+    brew: boolean
+    install_plan: string[]    // what Install would do; [] when it can't (or nothing is missing)
+    influxdb_version: string | null   // answering on 127.0.0.1:8086
+    grafana_version: string | null    // answering on 127.0.0.1:3000
+    started_here: { influxdb: boolean; grafana: boolean }
+    install: { state: 'idle' | 'running' | 'done' | 'failed'; error: string; log: string }
+    grafana_user: string
+    grafana_password: string
+  }
+  defaults: { influxdb_url: string; grafana_url: string; grafana_public_url: string }
+}
+
+export interface MonitoringSetupParams {
+  mode: 'local' | 'external'
+  influxdb_url?: string
+  database?: string
+  influxdb_user?: string
+  influxdb_password?: string
+  influxdb_url_for_grafana?: string
+  grafana_url?: string
+  grafana_public_url?: string
+  grafana_token?: string
+  grafana_user?: string
+  grafana_password?: string
+}
+
+export interface MonitoringSetupResult {
+  write_url: string
+  dashboard_url: string
+  grafana_url: string
+  influxdb_version: string
+  grafana_version: string
+  database_created: boolean
+  warnings: string[]
+  status: MonitoringStatus
+}
+
+export async function getMonitoring(): Promise<MonitoringStatus> {
+  return fetchJson<MonitoringStatus>(`${API_BASE}/monitoring`)
+}
+
+export async function installMonitoring(): Promise<MonitoringStatus> {
+  return fetchJson<MonitoringStatus>(`${API_BASE}/monitoring/install`, { method: 'POST' })
+}
+
+export async function setupMonitoring(params: MonitoringSetupParams): Promise<MonitoringSetupResult> {
+  return fetchJson<MonitoringSetupResult>(`${API_BASE}/monitoring/setup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  })
+}
+
+export async function stopMonitoring(): Promise<{ stopped: string[]; status: MonitoringStatus }> {
+  return fetchJson(`${API_BASE}/monitoring/stop`, { method: 'POST' })
+}
+
+export async function disableMonitoring(): Promise<MonitoringStatus> {
+  return fetchJson<MonitoringStatus>(`${API_BASE}/monitoring/disable`, { method: 'POST' })
+}
+
+/** The Grafana dashboard for one test (the Backend Listener's application tag), refreshing live */
+export function monitoringDashboardLink(dashboardUrl: string, application = ''): string {
+  if (!dashboardUrl) return ''
+  const params = new URLSearchParams({ refresh: '5s', from: 'now-15m', to: 'now' })
+  if (application) params.set('var-application', application)
+  return `${dashboardUrl}${dashboardUrl.includes('?') ? '&' : '?'}${params}`
+}
+
+/** The application tag the script's InfluxDB Backend Listener writes, or '' when it has none */
+export function listenerApplication(jmx: string | null): string {
+  if (!jmx || !jmx.includes('InfluxdbBackendListenerClient')) return ''
+  const m = jmx.match(/<elementProp name="application"[\s\S]*?<stringProp name="Argument\.value">([^<]*)</)
+  if (!m) return ''
+  const t = document.createElement('textarea')
+  t.innerHTML = m[1]
+  return t.value
 }
 
 export async function getSettings(): Promise<Settings> {

@@ -5,7 +5,7 @@ import {
   FileText, Download, Play, BarChart2, ChevronRight,
   Code, Zap, RefreshCw, Info, Globe, Eye, X, ChevronDown, ChevronUp,
   Search, Shield, Cpu, FileDown, RotateCcw, XCircle, Wrench, Layers, Scissors, Sparkles, Target, Plus,
-  Square, Video, Copy, Check,
+  Square, Video, Copy, Check, Activity, ExternalLink, Laptop, Server,
 } from 'lucide-react'
 
 import ReportAnalyzer from '../components/ReportAnalyzer'
@@ -22,6 +22,8 @@ import {
   getHarAnalysis, scanSensitive, downloadK6, downloadCiYaml, downloadZip,
   autoTransactions, sortTransactions, applyRule, rawConvertHar, getResponses, saveCorrelations, replayFix,
   getRunLive, stopRun, getJmeterInfo,
+  getMonitoring, installMonitoring, setupMonitoring, stopMonitoring, disableMonitoring,
+  monitoringDashboardLink, listenerApplication, type MonitoringStatus,
   proxyStart, proxyStop, proxyStatus, proxyTransaction, downloadHar,
   type ProxyStartResult, type ProxyStatusResult, type ProxyStopResult,
   type CorrelatedValue, type ReplayFixResult, type LiveSnapshot, type RequestDetail, type RequestPreview,
@@ -41,6 +43,7 @@ const tint = (color: string, pct: number) => `color-mix(in srgb, ${color} ${pct}
 const STEPS = [
   { label: 'Upload', icon: Upload },
   { label: 'Correlate Values', icon: Zap },
+  { label: 'Live Monitoring', icon: Activity },
   { label: 'Generate Script', icon: Code },
   { label: 'Run Test', icon: Play },
   { label: 'View Report', icon: BarChart2 },
@@ -3214,7 +3217,7 @@ function StepCorrelate() {
 
       {sessionId && (
         <div style={{ marginTop: '24px', display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-          <Btn onClick={applyAndNext} disabled={saving || anyBusy}>{saving ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Saving…</> : <>Next: Generate Script <ChevronRight size={15} /></>}</Btn>
+          <Btn onClick={applyAndNext} disabled={saving || anyBusy}>{saving ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Saving…</> : <>Next: Live Monitoring <ChevronRight size={15} /></>}</Btn>
           <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
             {enabledCount > 0
               ? `${enabledCount} correlation${enabledCount !== 1 ? 's' : ''} will be applied to the generated script`
@@ -3746,7 +3749,248 @@ function SlaEditor({ transactionNames: txnNames, grouped }: { transactionNames: 
 }
 
 // ---------------------------------------------------------------------------
-// Step 2: Generate JMX
+// Step 2: Live Monitoring (optional) — InfluxDB + Grafana
+// ---------------------------------------------------------------------------
+
+const EMPTY_EXTERNAL = {
+  influxdb_url: '', database: 'jmeter', influxdb_user: '', influxdb_password: '', influxdb_url_for_grafana: '',
+  grafana_url: '', grafana_public_url: '', grafana_token: '', grafana_user: '', grafana_password: '',
+}
+
+function ServiceRow({ name, installed, version, detail }: { name: string; installed: boolean; version: string | null; detail: string }) {
+  const color = version ? 'var(--success)' : installed ? 'var(--warning)' : 'var(--text-muted)'
+  const state = version ? `Running · ${version}` : installed ? 'Installed · not running' : 'Not installed'
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px 14px', borderRadius: '12px', border: '1px solid var(--border)', background: 'var(--bg-surface)' }}>
+      <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: color, flexShrink: 0 }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>{name}</div>
+        <div style={{ fontSize: '12px', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{detail}</div>
+      </div>
+      <div style={{ fontSize: '12px', fontWeight: 500, color }}>{state}</div>
+    </div>
+  )
+}
+
+function StepMonitoring() {
+  const { setStep, jmx } = useAppStore()
+  const [st, setSt] = useState<MonitoringStatus | null>(null)
+  const [mode, setMode] = useState<'local' | 'external'>('local')
+  const [busy, setBusy] = useState<'' | 'setup' | 'install' | 'stop' | 'disable'>('')
+  const [error, setError] = useState('')
+  const [warnings, setWarnings] = useState<string[]>([])
+  const [ext, setExt] = useState(EMPTY_EXTERNAL)
+  const [advanced, setAdvanced] = useState(false)
+  const setE = (k: keyof typeof EMPTY_EXTERNAL) => (v: string) => setExt(prev => ({ ...prev, [k]: v }))
+
+  const refresh = useCallback(async () => {
+    try { setSt(await getMonitoring()) } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+  }, [])
+
+  useEffect(() => {
+    getMonitoring().then(s => {
+      setSt(s)
+      setMode(s.mode === 'external' || !s.local.supported ? 'external' : 'local')
+      setExt(prev => ({
+        ...prev,
+        influxdb_url: s.defaults.influxdb_url, grafana_url: s.defaults.grafana_url,
+        grafana_public_url: s.defaults.grafana_public_url,
+      }))
+      if (s.defaults.grafana_public_url) setAdvanced(true)
+    }).catch(e => setError(e instanceof Error ? e.message : String(e)))
+  }, [])
+
+  // While Homebrew installs, follow its progress
+  const installing = st?.local.install.state === 'running'
+  useEffect(() => {
+    if (!installing) return
+    const id = setInterval(refresh, 3000)
+    return () => clearInterval(id)
+  }, [installing, refresh])
+
+  const act = async (kind: typeof busy, fn: () => Promise<void>) => {
+    setBusy(kind); setError('')
+    try { await fn() } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy('') }
+  }
+  const install = () => act('install', async () => setSt(await installMonitoring()))
+  const setup = () => act('setup', async () => {
+    setWarnings([])
+    const res = await setupMonitoring(mode === 'local' ? { mode } : { mode, ...ext })
+    setSt(res.status)
+    setWarnings(res.warnings)
+  })
+  const stop = () => act('stop', async () => setSt((await stopMonitoring()).status))
+  const disable = () => act('disable', async () => setSt(await disableMonitoring()))
+
+  const local = st?.local
+  const bothInstalled = !!local?.influxd && !!local?.grafana
+  const bothRunning = !!local?.influxdb_version && !!local?.grafana_version
+  const canSetupLocal = !!local && (bothInstalled || bothRunning) && !installing
+  const canSetupExternal = ext.influxdb_url.trim() !== '' && ext.grafana_url.trim() !== ''
+  const dashboard = st ? monitoringDashboardLink(st.dashboard_url, listenerApplication(jmx)) : ''
+
+  const modeCard = (key: 'local' | 'external', Icon: typeof Laptop, title: string, detail: string, disabled = false) => {
+    const active = mode === key
+    return (
+      <button onClick={() => !disabled && setMode(key)} disabled={disabled}
+        style={{ flex: 1, textAlign: 'left', padding: '16px 18px', borderRadius: '16px', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1,
+          border: `1px solid ${active ? 'rgba(var(--accent-rgb),0.5)' : 'var(--border)'}`, background: active ? 'rgba(var(--accent-rgb),0.08)' : 'var(--bg-surface)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
+          <Icon size={15} style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }} /> {title}
+        </div>
+        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{detail}</div>
+      </button>
+    )
+  }
+
+  return (
+    <motion.div {...fadeSlide}>
+      <SectionTitle>Live Monitoring <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-muted)' }}>optional</span></SectionTitle>
+      <p style={{ fontSize: '14px', color: 'var(--text-secondary)', margin: '-8px 0 20px 0', maxWidth: '820px', lineHeight: 1.6 }}>
+        Watch response times, throughput, errors and active users in Grafana while the test runs. JMeter's InfluxDB
+        Backend Listener writes them to InfluxDB, and Grafana shows them. Set it up once: every script you generate
+        after that sends its metrics there. Skip this step to run without it.
+      </p>
+
+      {!st && !error && (
+        <Card><div style={{ display: 'flex', gap: '10px', alignItems: 'center', color: 'var(--text-secondary)' }}>
+          <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} /> Checking InfluxDB and Grafana…
+        </div></Card>
+      )}
+
+      {st?.enabled && (
+        <Card style={{ marginBottom: '16px', borderColor: 'rgba(var(--success-rgb),0.35)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+            <CheckCircle size={18} style={{ color: 'var(--success)' }} />
+            <div style={{ fontSize: '16px', fontWeight: 600, color: 'var(--text-primary)' }}>Live monitoring is on</div>
+            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{st.mode === 'local' ? 'InfluxDB and Grafana on this computer' : st.mode === 'external' ? 'your InfluxDB and Grafana' : ''}</span>
+          </div>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+            Scripts generated from now on stream to <code style={{ fontSize: '12px' }}>{st.write_url.replace(/([?&]p=)[^&]*/, '$1•••')}</code>
+          </div>
+          {st.mode === 'local' && local && !bothRunning && (
+            <div style={{ fontSize: '13px', color: 'var(--warning)', marginBottom: '4px' }}>
+              InfluxDB or Grafana is not running right now. They start again on their own when a test runs, or click Set up again.
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '14px' }}>
+            {dashboard && <Btn small onClick={() => window.open(dashboard, '_blank')}><ExternalLink size={13} /> Open Grafana dashboard</Btn>}
+            {st.mode === 'local' && (local?.started_here.influxdb || local?.started_here.grafana) && (
+              <Btn small variant="ghost" onClick={stop} disabled={!!busy}>
+                {busy === 'stop' ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <Square size={13} />} Stop InfluxDB and Grafana
+              </Btn>
+            )}
+            <Btn small variant="ghost" onClick={disable} disabled={!!busy}><X size={13} /> Turn off for new scripts</Btn>
+          </div>
+        </Card>
+      )}
+
+      {st && (
+        <Card style={{ marginBottom: '16px' }}>
+          <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '12px' }}>
+            {st.enabled ? 'Set up again or switch servers' : 'Where should the metrics go?'}
+          </div>
+          <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
+            {modeCard('local', Laptop, 'On this computer', local?.supported
+              ? 'ProjectStack installs and runs InfluxDB and Grafana for you'
+              : 'Not available in Docker: use the monitoring profile and connect to it', !local?.supported)}
+            {modeCard('external', Server, 'Servers I already run', 'Connect to your InfluxDB (1.x API) and Grafana')}
+          </div>
+
+          {mode === 'local' && local && (
+            <>
+              <div style={{ display: 'grid', gap: '8px', marginBottom: '16px' }}>
+                <ServiceRow name="InfluxDB 1.x" installed={!!local.influxd} version={local.influxdb_version}
+                  detail={local.influxd ? `${local.influxd} · 127.0.0.1:8086` : 'Stores the metrics JMeter sends'} />
+                <ServiceRow name="Grafana" installed={!!local.grafana} version={local.grafana_version}
+                  detail={local.grafana ? `${local.grafana} · 127.0.0.1:3000` : 'Shows them as a live dashboard'} />
+              </div>
+
+              {!bothInstalled && !bothRunning && (
+                local.install_plan.length > 0 ? (
+                  <div style={{ marginBottom: '16px' }}>
+                    <Btn onClick={install} disabled={installing || !!busy}>
+                      {installing ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Installing…</> : <><Download size={14} /> {local.install.state === 'failed' ? 'Try again' : 'Install'}</>}
+                    </Btn>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '8px' }}>
+                      Installs {local.install_plan.join(', and ')}. This takes a few minutes, depending on your connection;
+                      an interrupted download continues where it stopped.
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ marginBottom: '16px' }}>
+                    <InfoBox msg="Install InfluxDB 1.x and Grafana with your system's packages (or Homebrew), then come back to this step. Or connect to servers you already run." />
+                  </div>
+                )
+              )}
+              {(installing || local.install.state === 'failed') && local.install.log && (
+                <pre style={{ fontSize: '11px', lineHeight: 1.5, maxHeight: '180px', overflow: 'auto', background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '12px', padding: '10px 12px', color: 'var(--text-secondary)', marginBottom: '16px', whiteSpace: 'pre-wrap' }}>
+                  {local.install.log}
+                </pre>
+              )}
+              {local.install.state === 'failed' && <div style={{ marginBottom: '16px' }}><ErrorBox msg={local.install.error || 'The install failed'} /></div>}
+
+              <Btn onClick={setup} disabled={!canSetupLocal || !!busy}>
+                {busy === 'setup'
+                  ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Starting and setting up… (Grafana's first start takes up to a minute)</>
+                  : <><Play size={14} /> {bothRunning ? 'Set up the dashboard' : 'Start and set up'}</>}
+              </Btn>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px', lineHeight: 1.6 }}>
+                Creates the <code>jmeter</code> database (metrics kept 30 days), the InfluxDB data source and a JMeter dashboard.
+                Only this computer can reach them. Watching the dashboard needs no sign-in; to edit it, sign in to Grafana
+                as <code>{local.grafana_user}</code> / <code>{local.grafana_password}</code>. Data and logs are in <code>~/.projectstack/monitoring</code>.
+              </div>
+            </>
+          )}
+
+          {mode === 'external' && (
+            <>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px', marginBottom: '14px' }}>
+                <div><Label>InfluxDB address</Label><Input value={ext.influxdb_url} onChange={setE('influxdb_url')} placeholder="http://influxdb.example.com:8086" /></div>
+                <div><Label>Database</Label><Input value={ext.database} onChange={setE('database')} placeholder="jmeter" /></div>
+                <div><Label>InfluxDB user (optional)</Label><Input value={ext.influxdb_user} onChange={setE('influxdb_user')} /></div>
+                <div><Label>InfluxDB password (optional)</Label><Input value={ext.influxdb_password} onChange={setE('influxdb_password')} type="password" /></div>
+                <div><Label>Grafana address</Label><Input value={ext.grafana_url} onChange={setE('grafana_url')} placeholder="http://grafana.example.com:3000" /></div>
+                <div><Label>Grafana service account token</Label><Input value={ext.grafana_token} onChange={setE('grafana_token')} type="password" placeholder="glsa_…  (or a user and password below)" /></div>
+                <div><Label>Grafana user</Label><Input value={ext.grafana_user} onChange={setE('grafana_user')} disabled={!!ext.grafana_token} /></div>
+                <div><Label>Grafana password</Label><Input value={ext.grafana_password} onChange={setE('grafana_password')} type="password" disabled={!!ext.grafana_token} /></div>
+              </div>
+              <button onClick={() => setAdvanced(a => !a)} style={{ background: 'transparent', border: 'none', color: 'var(--accent)', cursor: 'pointer', fontSize: '13px', padding: 0, marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                {advanced ? <ChevronUp size={13} /> : <ChevronDown size={13} />} Addresses differ for Grafana or the browser (Docker, proxies)
+              </button>
+              {advanced && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px', marginBottom: '14px' }}>
+                  <div><Label>InfluxDB address as Grafana reaches it</Label><Input value={ext.influxdb_url_for_grafana} onChange={setE('influxdb_url_for_grafana')} placeholder="same as InfluxDB address" /></div>
+                  <div><Label>Grafana address in your browser</Label><Input value={ext.grafana_public_url} onChange={setE('grafana_public_url')} placeholder="same as Grafana address" /></div>
+                </div>
+              )}
+              <Btn onClick={setup} disabled={!canSetupExternal || !!busy}>
+                {busy === 'setup' ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Connecting…</> : <><Zap size={14} /> Connect and create the dashboard</>}
+              </Btn>
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px', lineHeight: 1.6 }}>
+                ProjectStack creates the database if it is missing, adds an InfluxDB data source and a JMeter dashboard to Grafana
+                (the token or user needs the Admin role). Tokens and passwords for Grafana are used once and not saved. An InfluxDB
+                password is written into the scripts' Backend Listener, as JMeter needs it.
+              </div>
+            </>
+          )}
+        </Card>
+      )}
+
+      {warnings.map((w, i) => <div key={i} style={{ marginBottom: '12px' }}><InfoBox msg={w} /></div>)}
+      {error && <div style={{ marginBottom: '16px', whiteSpace: 'pre-wrap' }}><ErrorBox msg={error} /></div>}
+
+      <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '8px' }}>
+        {!st?.enabled && <Btn variant="ghost" onClick={() => setStep(3)}>Skip</Btn>}
+        <Btn onClick={() => setStep(3)}>Generate Script <ChevronRight size={15} /></Btn>
+      </div>
+      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+    </motion.div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: Generate JMX
 // ---------------------------------------------------------------------------
 
 function StepGenerate() {
@@ -4058,7 +4302,13 @@ function StepGenerate() {
             {useGrafana && (
               <div style={{ marginTop: '4px', paddingLeft: '24px' }}>
                 <Label>InfluxDB Write URL</Label>
-                <Input value={grafanaUrl} onChange={setGrafanaUrl} placeholder="http://localhost:8086/api/v2/write?org=jmeter&bucket=jmeter" />
+                <Input value={grafanaUrl} onChange={setGrafanaUrl} placeholder="http://localhost:8086/write?db=jmeter" />
+              </div>
+            )}
+            {!grafanaUrl && (
+              <div style={{ paddingLeft: '25px', fontSize: '12px', color: 'var(--text-muted)' }}>
+                No InfluxDB and Grafana yet.{' '}
+                <button onClick={() => setStep(2)} style={{ background: 'transparent', border: 'none', color: 'var(--accent)', cursor: 'pointer', fontSize: '12px', padding: 0 }}>Set them up in step 3 → Live Monitoring</button>
               </div>
             )}
           </div>
@@ -4104,7 +4354,7 @@ function StepGenerate() {
                   <Btn variant="ghost" small onClick={() => sessionId && downloadZip(sessionId).catch(() => {})}>ZIP</Btn>
                 </div>
               </div>
-              <Btn onClick={() => setStep(3)} fullWidth>
+              <Btn onClick={() => setStep(4)} fullWidth>
                 Next: Run Test <ChevronRight size={15} />
               </Btn>
             </div>
@@ -4120,7 +4370,7 @@ function StepGenerate() {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Run Test
+// Step 4: Run Test
 // ---------------------------------------------------------------------------
 
 function SlaSummary({ sla, onEdit }: { sla: SlaConfig | null; onEdit: () => void }) {
@@ -4141,7 +4391,7 @@ function SlaSummary({ sla, onEdit }: { sla: SlaConfig | null; onEdit: () => void
           </>
         )}
       </div>
-      <Btn small variant="ghost" onClick={onEdit}>{active ? 'Change in step 3' : 'Define in step 3'}</Btn>
+      <Btn small variant="ghost" onClick={onEdit}>{active ? 'Change in step 4' : 'Define in step 4'}</Btn>
     </div>
   )
 }
@@ -4170,6 +4420,9 @@ function StepRun() {
   const [done, setDone] = useState(false)
   const [summary, setSummary] = useState<null | { total: number; passed: number; avg: number }>(null)
   const [grafanaUrl, setGrafanaUrl] = useState('')
+  const [dashboardUrl, setDashboardUrl] = useState('')
+  const { jmx } = useAppStore()
+  const listenerApp = listenerApplication(jmx)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const [live, setLive] = useState<LiveSnapshot | null>(null)
@@ -4201,6 +4454,7 @@ function StepRun() {
         if (s.default_loops)   setLoops(s.default_loops)
       }
       if (s.grafana_url)     setGrafanaUrl(s.grafana_url)
+      if (s.grafana_ui_url)  setDashboardUrl(s.grafana_ui_url)
     }).catch(() => {})
     // Reinitialize from store when navigating back
     if (storedResults && !done) {
@@ -4244,6 +4498,13 @@ function StepRun() {
     if (pollRef.current) clearInterval(pollRef.current)
   }, [])
 
+  // The dashboard set up in Live Monitoring, showing this script's test; else Grafana next to InfluxDB
+  const openGrafana = () => {
+    if (dashboardUrl) { window.open(monitoringDashboardLink(dashboardUrl, listenerApp), '_blank'); return }
+    const base = grafanaUrl.replace('/api/v2/write', '').split('?')[0].replace(/\/write$/, '')
+    window.open(base.replace(':8086', ':3000'), '_blank')
+  }
+
   return (
     <motion.div {...fadeSlide}>
       <SectionTitle>Run Performance Test</SectionTitle>
@@ -4259,7 +4520,7 @@ function StepRun() {
             <div style={{ fontSize: '14px', color: 'var(--text-primary)', marginBottom: '4px' }}>{describeThreadGroup(pluginTg)}</div>
             <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
               {generatedLoadConfig && <>Peak {generatedLoadConfig.threads} users · about {fmtSecs(generatedLoadConfig.duration_seconds)} in total. </>}
-              Change the schedule in step 3 and generate again.
+              Change the schedule in step 4 and generate again.
             </div>
           </div>
         ) : (
@@ -4279,13 +4540,18 @@ function StepRun() {
           </>
         )}
         <div style={{ marginBottom: '16px' }}>
-          <SlaSummary sla={sla} onEdit={() => setStep(2)} />
+          <SlaSummary sla={sla} onEdit={() => setStep(3)} />
         </div>
-        <Btn onClick={run} disabled={loading || !sessionId}>
-          {loading
-            ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Running… ({elapsed}s)</>
-            : <><Play size={14} /> Run Test</>}
-        </Btn>
+        <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <Btn onClick={run} disabled={loading || !sessionId}>
+            {loading
+              ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Running… ({elapsed}s)</>
+              : <><Play size={14} /> Run Test</>}
+          </Btn>
+          {listenerApp && grafanaUrl && (
+            <Btn variant="ghost" onClick={openGrafana}><Activity size={14} /> {loading ? 'Watch live in Grafana' : 'Open Grafana dashboard'}</Btn>
+          )}
+        </div>
       </Card>
 
       {live ? (
@@ -4322,16 +4588,8 @@ function StepRun() {
             <StatCard label="Avg Response" value={`${summary.avg.toFixed(0)} ms`} />
           </div>
           <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-            <Btn onClick={() => setStep(4)}>View Report <ChevronRight size={15} /></Btn>
-            {grafanaUrl && (
-              <Btn variant="ghost" onClick={() => {
-                const base = grafanaUrl.replace('/api/v2/write', '').split('?')[0]
-                const grafanaUi = base.replace(':8086', ':3000')
-                window.open(grafanaUi, '_blank')
-              }}>
-                Open Grafana UI
-              </Btn>
-            )}
+            <Btn onClick={() => setStep(5)}>View Report <ChevronRight size={15} /></Btn>
+            {grafanaUrl && <Btn variant="ghost" onClick={openGrafana}><ExternalLink size={14} /> Open Grafana UI</Btn>}
           </div>
           {sessionId && <AnalyzeRunPrompt sessionId={sessionId} />}
         </motion.div>
@@ -4343,7 +4601,7 @@ function StepRun() {
 }
 
 // ---------------------------------------------------------------------------
-// Step 4: Report (no charts — high-level table + HTML download)
+// Step 5: Report (no charts — high-level table + HTML download)
 // ---------------------------------------------------------------------------
 
 function SlaResultCard({ sla, onDefine }: { sla?: SlaResult; onDefine: () => void }) {
@@ -4353,7 +4611,7 @@ function SlaResultCard({ sla, onDefine }: { sla?: SlaResult; onDefine: () => voi
         <Target size={18} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
         <div style={{ flex: 1, minWidth: '220px' }}>
           <div style={{ fontSize: '14px', fontWeight: 600 }}>No SLA defined</div>
-          <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>This run is reported as measured — it is not marked pass or fail. Define an SLA in step 3 and run again to judge it.</div>
+          <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>This run is reported as measured — it is not marked pass or fail. Define an SLA in step 4 and run again to judge it.</div>
         </div>
         <Btn small variant="ghost" onClick={onDefine}>Define SLA</Btn>
       </Card>
@@ -4481,7 +4739,7 @@ function StepReport() {
 
       {downloadError && <div style={{ marginBottom: '12px' }}><ErrorBox msg={downloadError} /></div>}
 
-      <SlaResultCard sla={results.sla} onDefine={() => setStep(2)} />
+      <SlaResultCard sla={results.sla} onDefine={() => setStep(3)} />
 
       {/* High-level summary table */}
       <Card style={{ marginBottom: '20px' }}>
@@ -4562,6 +4820,7 @@ export default function AppPage() {
   const stepComponents = [
     <StepUpload key="upload" />,
     <StepCorrelate key="correlate" />,
+    <StepMonitoring key="monitoring" />,
     <StepGenerate key="generate" />,
     <StepRun key="run" />,
     <StepReport key="report" />,

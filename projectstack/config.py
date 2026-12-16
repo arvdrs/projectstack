@@ -34,7 +34,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "default_threads": "1",
     "default_rampup": "1",
     "default_loops": "1",
-    "grafana_url": "",
+    "grafana_url": "",                    # InfluxDB write URL: scripts get JMeter's Backend Listener when set
+    "grafana_ui_url": "",                 # the Grafana dashboard live metrics show in
+    "monitoring_mode": "",                # local (InfluxDB + Grafana started by ProjectStack) | external | ""
     "gmail_address": "",
     "gmail_app_password": "",
     # Results analysis — a local ClickHouse by default (deploy/clickhouse/docker-compose.yml)

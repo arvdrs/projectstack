@@ -57,6 +57,7 @@ from projectstack.analyzer.report_analyzer import (
 )
 from projectstack.analyzer.sla import normalize_sla, evaluate_sla
 from projectstack.exporter import email_report
+from projectstack.monitoring import grafana_stack
 from projectstack.exporter.k6_exporter import export_k6
 from projectstack.exporter.cicd_exporter import export_github_actions, export_jenkins
 
@@ -170,6 +171,7 @@ class SettingsUpdate(BaseModel):
     default_rampup: Optional[str] = None
     default_loops: Optional[str] = None
     grafana_url: Optional[str] = None
+    grafana_ui_url: Optional[str] = None
     gmail_address: Optional[str] = None
     gmail_app_password: Optional[str] = None
     aws_profile: Optional[str] = None
@@ -396,7 +398,7 @@ async def update_settings(body: SettingsUpdate):
     # Non-secret fields — update directly
     for field in ("ai_provider", "ollama_url", "ollama_model",
                   "jmeter_path", "default_threads", "default_rampup", "default_loops",
-                  "grafana_url", "gmail_address", "aws_profile", "aws_region", "aws_access_key_id",
+                  "grafana_url", "grafana_ui_url", "gmail_address", "aws_profile", "aws_region", "aws_access_key_id",
                   "azure_subscription_id", "azure_tenant_id", "azure_client_id", "cloud_auto_fetch"):
         val = getattr(body, field, None)
         if val is not None:
@@ -1679,6 +1681,8 @@ async def run_test(session_id: str, body: RunRequest):
     live = LiveRun(run_dir / "results.jtl", effective, expected)
     _live_runs[session_id] = live
 
+    await asyncio.to_thread(_start_local_monitoring_for, jmx_path)
+
     try:
         # JMeter blocks for the whole test — run it off the event loop so the API
         # (status polling, other pages) stays responsive meanwhile.
@@ -2235,135 +2239,7 @@ async def get_report_status(session_id: str):
 
 def _build_grafana_dashboard(test_name: str) -> dict:
     """Return a Grafana dashboard JSON for JMeter metrics streamed via InfluxDB."""
-    def _ts_panel(panel_id: int, title: str, unit: str, x: int, y: int, w: int, h: int,
-                  select_field: str, alias: str, stat: str = "mean",
-                  tag_filter: list | None = None) -> dict:
-        tags = [
-            {"key": "application", "operator": "=~", "value": "/^$application$/"},
-            {"condition": "AND", "key": "statut", "operator": "=", "value": "all"},
-            {"condition": "AND", "key": "transaction", "operator": "!=", "value": "internal"},
-        ]
-        if tag_filter:
-            tags = tag_filter
-        return {
-            "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB}"},
-            "fieldConfig": {
-                "defaults": {
-                    "color": {"mode": "palette-classic"},
-                    "custom": {"lineWidth": 2},
-                    "unit": unit,
-                },
-            },
-            "gridPos": {"h": h, "w": w, "x": x, "y": y},
-            "id": panel_id,
-            "options": {
-                "legend": {"calcs": ["mean", "max"], "displayMode": "list", "placement": "bottom"},
-                "tooltip": {"mode": "multi"},
-            },
-            "targets": [{
-                "alias": alias,
-                "groupBy": [
-                    {"params": ["$__interval"], "type": "time"},
-                    {"params": ["transaction"], "type": "tag"},
-                    {"params": ["null"], "type": "fill"},
-                ],
-                "measurement": "jmeter",
-                "orderByTime": "ASC",
-                "policy": "default",
-                "refId": "A",
-                "resultFormat": "time_series",
-                "select": [[{"params": [select_field], "type": "field"}, {"params": [], "type": stat}]],
-                "tags": tags,
-            }],
-            "title": title,
-            "type": "timeseries",
-        }
-
-    vusers_panel = {
-        "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB}"},
-        "fieldConfig": {
-            "defaults": {
-                "color": {"mode": "fixed", "fixedColor": "blue"},
-                "custom": {"lineWidth": 2},
-                "unit": "short",
-            },
-        },
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 9},
-        "id": 5,
-        "options": {"legend": {"displayMode": "list"}, "tooltip": {"mode": "single"}},
-        "targets": [{
-            "alias": "Active Threads",
-            "groupBy": [
-                {"params": ["$__interval"], "type": "time"},
-                {"params": ["null"], "type": "fill"},
-            ],
-            "measurement": "jmeter",
-            "orderByTime": "ASC",
-            "policy": "default",
-            "refId": "A",
-            "resultFormat": "time_series",
-            "select": [[{"params": ["maxAT"], "type": "field"}, {"params": [], "type": "mean"}]],
-            "tags": [
-                {"key": "application", "operator": "=~", "value": "/^$application$/"},
-                {"condition": "AND", "key": "transaction", "operator": "=", "value": "internal"},
-            ],
-        }],
-        "title": "Virtual Users (Active Threads)",
-        "type": "timeseries",
-    }
-
-    return {
-        "__inputs": [{"name": "DS_INFLUXDB", "label": "InfluxDB", "type": "datasource", "pluginId": "influxdb"}],
-        "__requires": [
-            {"type": "datasource", "id": "influxdb", "name": "InfluxDB", "version": "1.0.0"},
-            {"type": "panel", "id": "timeseries", "name": "Time series", "version": ""},
-        ],
-        "annotations": {"list": []},
-        "description": f"JMeter Performance Dashboard — {test_name}",
-        "editable": True,
-        "graphTooltip": 1,
-        "id": None,
-        "panels": [
-            _ts_panel(1, "Response Time — Avg & P90", "ms", 0, 0, 12, 8,
-                      "avg", "$tag_transaction"),
-            _ts_panel(2, "Response Time — P90", "ms", 12, 0, 12, 8,
-                      "pct90.0", "$tag_transaction"),
-            _ts_panel(3, "Throughput (req/s)", "reqps", 0, 9, 12, 8,
-                      "count", "$tag_transaction", stat="sum"),
-            _ts_panel(4, "Error Count", "short", 0, 18, 12, 8,
-                      "countError", "$tag_transaction", stat="sum",
-                      tag_filter=[
-                          {"key": "application", "operator": "=~", "value": "/^$application$/"},
-                          {"condition": "AND", "key": "transaction", "operator": "!=", "value": "internal"},
-                      ]),
-            vusers_panel,
-        ],
-        "refresh": "5s",
-        "schemaVersion": 38,
-        "tags": ["jmeter", "performance", "projectstack"],
-        "templating": {
-            "list": [{
-                "current": {},
-                "datasource": {"type": "influxdb", "uid": "${DS_INFLUXDB}"},
-                "definition": "SHOW TAG VALUES FROM jmeter WITH KEY = application",
-                "hide": 0,
-                "includeAll": False,
-                "name": "application",
-                "options": [],
-                "query": "SHOW TAG VALUES FROM jmeter WITH KEY = application",
-                "refresh": 2,
-                "sort": 0,
-                "type": "query",
-                "current": {"selected": False, "text": test_name, "value": test_name},
-            }],
-        },
-        "time": {"from": "now-15m", "to": "now"},
-        "timepicker": {},
-        "timezone": "browser",
-        "title": f"JMeter — {test_name}",
-        "uid": "jmeter-ps-" + re.sub(r"[^a-z0-9]", "", test_name.lower())[:8],
-        "version": 1,
-    }
+    return grafana_stack.build_dashboard(test_name)
 
 
 @app.get("/api/grafana-dashboard/{session_id}")
@@ -2383,6 +2259,106 @@ async def get_grafana_dashboard(session_id: str):
         content=dashboard,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Live monitoring: InfluxDB + Grafana, set up after correlation
+# ---------------------------------------------------------------------------
+
+class MonitoringSetup(BaseModel):
+    mode: Literal["local", "external"]
+    # external: servers the user already runs
+    influxdb_url: str = ""
+    database: str = "jmeter"
+    influxdb_user: str = ""
+    influxdb_password: str = ""
+    influxdb_url_for_grafana: str = ""     # InfluxDB's address as Grafana reaches it, when different
+    grafana_url: str = ""
+    grafana_public_url: str = ""           # Grafana's address in the browser, when different
+    grafana_token: str = ""                # a service account token, or user and password
+    grafana_user: str = ""
+    grafana_password: str = ""
+
+
+def _monitoring_status() -> dict:
+    return grafana_stack.status(_settings, in_docker=IN_DOCKER)
+
+
+@app.get("/api/monitoring")
+async def monitoring_status():
+    return await asyncio.to_thread(_monitoring_status)
+
+
+@app.post("/api/monitoring/install")
+async def monitoring_install():
+    """Install InfluxDB 1.x and Grafana with Homebrew, in the background: poll GET /api/monitoring."""
+    if IN_DOCKER:
+        raise HTTPException(status_code=400, detail="In Docker, start them with: docker compose --profile monitoring up -d")
+    try:
+        grafana_stack.start_install()
+    except grafana_stack.MonitoringError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return await asyncio.to_thread(_monitoring_status)
+
+
+@app.post("/api/monitoring/setup")
+async def monitoring_setup(body: MonitoringSetup):
+    """Start (local) or reach (external) InfluxDB and Grafana, create the database, data source and
+    dashboard, and save the write URL: scripts generated from now on stream metrics to it."""
+    try:
+        if body.mode == "local":
+            if IN_DOCKER:
+                raise grafana_stack.MonitoringError(
+                    "In Docker, run InfluxDB and Grafana next to the app (docker compose --profile monitoring up -d) "
+                    "and connect to them as existing servers.")
+            result = await asyncio.to_thread(grafana_stack.setup_local)
+        else:
+            if not body.influxdb_url.strip() or not body.grafana_url.strip():
+                raise grafana_stack.MonitoringError("Give the InfluxDB and Grafana addresses")
+            result = await asyncio.to_thread(
+                grafana_stack.provision, body.influxdb_url, body.grafana_url,
+                database=body.database, influxdb_user=body.influxdb_user.strip(),
+                influxdb_password=body.influxdb_password,
+                influxdb_url_for_grafana=body.influxdb_url_for_grafana,
+                grafana_public_url=body.grafana_public_url, grafana_token=body.grafana_token.strip(),
+                grafana_user=body.grafana_user.strip(), grafana_password=body.grafana_password,
+            )
+    except grafana_stack.MonitoringError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _settings["grafana_url"] = result["write_url"]
+    _settings["grafana_ui_url"] = result["dashboard_url"]
+    _settings["monitoring_mode"] = body.mode
+    _persist_settings()
+    return {**result, "status": await asyncio.to_thread(_monitoring_status)}
+
+
+@app.post("/api/monitoring/stop")
+async def monitoring_stop():
+    """Stop the InfluxDB and Grafana that ProjectStack started on this computer (data is kept)."""
+    stopped = await asyncio.to_thread(grafana_stack.stop_local)
+    return {"stopped": stopped, "status": await asyncio.to_thread(_monitoring_status)}
+
+
+@app.post("/api/monitoring/disable")
+async def monitoring_disable():
+    """Scripts generated from now on have no Backend Listener. The servers and dashboard stay."""
+    _settings["grafana_url"] = ""
+    _persist_settings()
+    return await asyncio.to_thread(_monitoring_status)
+
+
+def _start_local_monitoring_for(jmx_path: str) -> None:
+    """Before a run that streams to the InfluxDB ProjectStack runs, make sure it is up (it is not
+    restarted with the app). A failure only costs the live graphs, so it never stops the test."""
+    write = _settings.get("grafana_url", "")
+    if _settings.get("monitoring_mode") != "local" or not write.startswith(grafana_stack.LOCAL_INFLUXDB):
+        return
+    try:
+        if write.split("?")[0] not in Path(jmx_path).read_text(errors="replace"):
+            return
+        grafana_stack.start_local()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------

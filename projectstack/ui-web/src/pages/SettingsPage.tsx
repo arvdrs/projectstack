@@ -376,6 +376,7 @@ export default function SettingsPage() {
     default_rampup: '30',
     default_loops: '1',
     grafana_url: '',
+    grafana_ui_url: '',
     gmail_address: '',
     gmail_app_password: '',
   })
@@ -738,6 +739,20 @@ export default function SettingsPage() {
               onBlur={e => (e.currentTarget.style.borderColor = 'var(--border)')}
             />
           </Field>
+          <Field
+            label="Grafana dashboard URL"
+            help="Opened by Watch live in Grafana during a run. Live Monitoring fills both in when it sets up the dashboard."
+          >
+            <input
+              type="text"
+              value={form.grafana_ui_url ?? ''}
+              onChange={e => set('grafana_ui_url', e.target.value)}
+              placeholder="http://localhost:3000/d/projectstack-jmeter/projectstack-jmeter-live"
+              style={inputStyle}
+              onFocus={e => (e.currentTarget.style.borderColor = 'var(--accent)')}
+              onBlur={e => (e.currentTarget.style.borderColor = 'var(--border)')}
+            />
+          </Field>
           <div style={{
             padding: '12px 14px', borderRadius: '12px',
             background: 'rgba(var(--fg-rgb),0.04)', border: '1px solid var(--border)',
@@ -745,7 +760,8 @@ export default function SettingsPage() {
           }}>
             When set, the generated JMX includes an InfluxDB Backend Listener that pushes per-request
             metrics to your Grafana instance in real time. Enable <strong>Transaction Grouping</strong> in
-            the Generate step to see per-transaction latency in Grafana.
+            the Generate step to see per-transaction latency in Grafana. To install, start and connect
+            InfluxDB and Grafana for you, use <strong>HAR → JMX → Live Monitoring</strong> (after Correlate Values).
           </div>
         </Section>
 
