@@ -100,6 +100,19 @@ def test_replay_restores_missing_correlations(recorded, tmp_path):
     assert result["unverified_changes"] is False
 
 
+def test_validator_knows_every_extractor_the_generator_writes(recorded, tmp_path):
+    """Regex, CSS (HtmlExtractor) and JSON extractors all define their variables: no false
+    UNRESOLVED_VARIABLE errors for a script that replays."""
+    from projectstack.generator.jmx_generator import generate_jmx
+    from projectstack.generator.validator import validate_jmx
+
+    jmx = tmp_path / "flow.jmx"
+    generate_jmx(recorded, run_correlation(recorded, use_ai=False), jmx)
+    text = jmx.read_text()
+    assert 'testclass="RegexExtractor"' in text and 'testclass="HtmlExtractor"' in text
+    assert validate_jmx(jmx) == []
+
+
 @pytest.mark.skipif(__import__("shutil").which("k6") is None, reason="k6 not installed")
 def test_k6_export_replays_the_flow(recorded, tmp_path):
     import subprocess
