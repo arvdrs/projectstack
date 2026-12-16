@@ -261,7 +261,36 @@ Data** looks for personal data and tokens in URLs and bodies before you share th
 - **Test Data:** `P_` variables become JMeter User Defined Variables. CSV and TXT files become CSV
   Data Set Configs, either unique per thread or shared across threads.
 
-### 3. Generate Script
+### 3. Live Monitoring (optional)
+
+Watch response times, throughput, errors and active users in Grafana while a test runs: JMeter's
+InfluxDB Backend Listener writes them to InfluxDB, and Grafana shows them. Set it up once; every
+script generated after that sends its metrics there. **Skip** goes straight to Generate Script.
+
+- **On this computer:** ProjectStack runs InfluxDB 1.x and Grafana for you, on `127.0.0.1:8086`
+  and `127.0.0.1:3000`, where only this computer can reach them. If they are missing, **Install**
+  gets InfluxDB with Homebrew (`brew install influxdb@1`) and Grafana's official build from
+  grafana.com (about 280 MB, checked against its SHA-256, kept in
+  `~/.projectstack/monitoring/grafana-dist`); an interrupted download continues on the next try.
+  A Grafana you installed yourself (Homebrew, packages) is used instead. **Start and set up**
+  starts them, creates the `jmeter` database (metrics kept 30 days), the InfluxDB data source and
+  a JMeter dashboard in Grafana. Watching the dashboard needs no sign-in; to edit it, sign in as
+  `admin` / `admin`. Their data and logs are in `~/.projectstack/monitoring`. They keep running
+  until **Stop InfluxDB and Grafana**, and start again on their own when a test that streams to
+  them runs.
+- **Servers I already run:** the addresses of an InfluxDB with the 1.x API and of Grafana, with a
+  Grafana service account token (or user and password) with the Admin role. ProjectStack creates
+  the database if it is missing, then the data source and the dashboard. The Grafana token or
+  password is used once and not saved. An InfluxDB user and password go into the scripts' Backend
+  Listener, because JMeter needs them. When Grafana reaches InfluxDB at another address (Docker,
+  proxies), or the browser reaches Grafana at another address, give those too.
+- **Turn off for new scripts** stops adding the Backend Listener; the servers and dashboard stay.
+
+In Docker, `docker compose --profile monitoring up -d` runs InfluxDB and Grafana next to the app.
+Connect to them with **Servers I already run**: the addresses are filled in, and the Grafana sign-in
+is `admin` / `admin`.
+
+### 4. Generate Script
 
 - Test name and thread group: Thread Group, Stepping, Concurrency or Ultimate Thread Group, with
   the users, ramp-up and duration, or stages.
@@ -269,21 +298,22 @@ Data** looks for personal data and tokens in URLs and bodies before you share th
   - group the requests into Transaction Controllers;
   - add think times from the HAR's timestamps (Constant Timers);
   - add a View Results Tree listener for checking the script in JMeter;
-  - send metrics to Grafana through InfluxDB (Backend Listener).
+  - send metrics to Grafana through InfluxDB (Backend Listener): on when Live Monitoring is set up.
 - **SLA (optional):** a response-time target, a maximum error rate and a minimum throughput, with
   per-transaction response times when needed. The run is judged against it.
 - **Export Script:** the JMX, a k6 script, a GitHub Actions or Jenkins pipeline, or a ZIP for the
   team (the JMX, its correlations as JSON, the k6 script, a GitHub Actions workflow and a short
   README).
 
-### 4. Run Test
+### 5. Run Test
 
 ProjectStack runs the script with your local JMeter. The users, ramp-up, loops and duration come
 from the script, and you can change them here. A live monitor shows requests, errors and response
-times while the test runs, and **Open Grafana UI** appears when metrics go to Grafana. When JMeter
+times while the test runs. When the script sends metrics to Grafana, **Watch live in Grafana** opens
+the dashboard on this test. When JMeter
 finishes, ProjectStack offers to analyse the run (see [In the web app](#in-the-web-app)).
 
-### 5. View Report
+### 6. View Report
 
 - The run's **Test Execution Summary** and **Per-Transaction / Endpoint Detail**, judged against
   the SLA when one was set.
@@ -503,8 +533,8 @@ the raw samples; nothing is estimated by a model.
   questions about the run. Earlier analyses are listed on the same page.
 - **Graphs** (a card under a run's timeline): [the report graphs](#graphs-to-download) as JPEGs,
   one at a time or all five in a ZIP.
-- **After a test run** (step 4, Run Test): when JMeter finishes, ProjectStack offers to analyse the
-  run. It uses the run's results, the SLA you set in step 3 and the generated script (so correlation
+- **After a test run** (step 5, Run Test): when JMeter finishes, ProjectStack offers to analyse the
+  run. It uses the run's results, the SLA you set in step 4 and the generated script (so correlation
   problems point at the extractor responsible), compares the run with the last passing run of the
   same script, and shows the high-level observations with a link to the full analysis.
 - **Performance Highlights & Observations** (top of a run's page, and in both reports): when the test

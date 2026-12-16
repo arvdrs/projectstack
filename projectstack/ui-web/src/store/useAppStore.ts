@@ -209,7 +209,7 @@ export const useAppStore = create<AppState>((set) => ({
 
   setJmx: (jmx) => set((state) => ({
     jmx,
-    maxReachedStep: Math.max(state.maxReachedStep, 2),
+    maxReachedStep: Math.max(state.maxReachedStep, 3),
   })),
 
   setAnalysisRunId: (analysisRunId) => set({ analysisRunId }),
@@ -218,7 +218,7 @@ export const useAppStore = create<AppState>((set) => ({
     results,
     analysisRunId: null,
     reportUrl: results.html_report_url ?? null,
-    maxReachedStep: Math.max(state.maxReachedStep, 4),
+    maxReachedStep: Math.max(state.maxReachedStep, 5),
   })),
 
   setStep: (step) => set((state) => ({

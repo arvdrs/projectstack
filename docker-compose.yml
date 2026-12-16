@@ -3,6 +3,10 @@
 #
 #   docker compose up -d --build        then open http://localhost:6292
 #
+# Live monitoring in Grafana while tests run (HAR → JMX, step 3) — InfluxDB and Grafana too:
+#
+#   docker compose --profile monitoring up -d --build
+#
 # Settings that differ per person go in a .env file next to this one (README → Run with Docker).
 name: projectstack
 
@@ -25,6 +29,10 @@ services:
       PSTACK_CLICKHOUSE_HOST: clickhouse
       PSTACK_CLICKHOUSE_URL: ${PSTACK_CLICKHOUSE_URL:-}   # set to use a team ClickHouse instead
       PSTACK_DEFAULT_OLLAMA_URL: http://host.docker.internal:11434
+      # Pre-filled in Live Monitoring → Servers I already run (the monitoring profile below)
+      PSTACK_INFLUXDB_URL: ${PSTACK_INFLUXDB_URL:-http://influxdb:8086}
+      PSTACK_GRAFANA_URL: ${PSTACK_GRAFANA_URL:-http://grafana:3000}
+      PSTACK_GRAFANA_PUBLIC_URL: ${PSTACK_GRAFANA_PUBLIC_URL:-http://localhost:3000}
     extra_hosts:
       - "host.docker.internal:host-gateway"     # your computer, as seen from the container (Linux too)
     volumes:
@@ -51,6 +59,39 @@ services:
       retries: 30
       start_period: 10s
 
+  # --profile monitoring: JMeter's Backend Listener → InfluxDB → Grafana. Connect them once in
+  # HAR → JMX → Live Monitoring → Servers I already run (the addresses are filled in), Grafana
+  # user admin / admin; watching dashboards needs no sign-in.
+  influxdb:
+    image: influxdb:1.11
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      INFLUXDB_REPORTING_DISABLED: "true"
+      INFLUXDB_MONITOR_STORE_ENABLED: "false"
+      INFLUXDB_HTTP_LOG_ENABLED: "false"
+    volumes:
+      - influxdb-data:/var/lib/influxdb
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    depends_on: [influxdb]
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+
 volumes:
   data:
   clickhouse-data:
+  influxdb-data:
+  grafana-data:

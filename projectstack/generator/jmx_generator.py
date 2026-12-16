@@ -1409,9 +1409,10 @@ class JmxGenerator:
         coll = ET.SubElement(args_el, "collectionProp", name="Arguments.arguments")
 
         params = [
-            ("influxdbMetricsSender",
-             "org.apache.jmeter.visualizers.backend.influxdb.InfluxdbBackendListenerClient"),
+            # The class that sends the metrics (not the listener client: JMeter quits silently then)
+            ("influxdbMetricsSender", "org.apache.jmeter.visualizers.backend.influxdb.HttpMetricsSender"),
             ("influxdbUrl", self.grafana_url),
+            ("influxdbToken", ""),             # InfluxDB 2.x only; 1.x takes u= / p= in the URL
             ("application", self.test_name),
             ("measurement", "jmeter"),
             ("summaryOnly", "false"),
@@ -1419,6 +1420,7 @@ class JmxGenerator:
             ("percentiles", "90;95;99"),
             ("testTitle", self.test_name),
             ("eventTags", ""),
+            ("queueSize", "5000"),
         ]
         for name, value in params:
             ep = ET.SubElement(coll, "elementProp", name=name, elementType="Argument")
